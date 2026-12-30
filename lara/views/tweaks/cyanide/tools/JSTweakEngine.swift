@@ -147,6 +147,7 @@ final class JSTweakEngine {
 
     private func jsToU64(_ value: JSValue?) -> UInt64 {
         guard let value else { return 0 }
+        if value.isBoolean { return value.toBool() ? 1 : 0 }
         if value.isString {
             let text = (value.toString() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if text.lowercased().hasPrefix("0x") {
@@ -197,18 +198,17 @@ final class JSTweakEngine {
         cyRemoteLock.lock()
         defer { cyRemoteLock.unlock() }
         guard let (proc, _) = activeRemote() else { return 0 }
-        let sel = remoteSelector(proc, selName)
-        guard sel != 0 else { return 0 }
         var a = args
         while a.count < 4 { a.append(0) }
         if onMain {
-            var result: UInt64 = 0
-            _ = proc.doSync(onMainThread: {
-                result = remote_msg(proc, target, sel, a[0], a[1], a[2], a[3])
-                return true
-            })
-            return result
+            // doSync(onMainThread:) runs in place on Terminus sessions, so hand
+            // off through NSInvocation to reach the real main thread.
+            guard jsn_begin(proc) else { return 0 }
+            defer { jsn_end() }
+            return selName.withCString { jsn_msg_main(target, $0, a[0], a[1], a[2], a[3]) }
         }
+        let sel = remoteSelector(proc, selName)
+        guard sel != 0 else { return 0 }
         return remote_msg(proc, target, sel, a[0], a[1], a[2], a[3])
     }
 
@@ -321,6 +321,8 @@ final class JSTweakEngine {
         }
         install("r_nsstr", rNsStr, in: ctx)
 
+        installNativeBridge(into: ctx, gen: gen, name: name)
+
         let zeroPage: @convention(block) (JSValue, JSValue) -> NSNumber = { [weak self] pathVal, offsetVal in
             guard let self, self.isActive(gen) else { return NSNumber(value: false) }
             let path = pathVal.toString() ?? ""
@@ -365,6 +367,119 @@ final class JSTweakEngine {
             self.clearTimer(id: Int(timerVal.toInt32()))
         }
         install("clearTimeout", clearTimeoutBlock, in: ctx)
+    }
+
+    // MARK: - Native bridge (C calls, swizzling, memory inspection)
+
+    private func withNative<T>(_ gen: UInt64, _ body: () -> T?) -> T? {
+        guard isActive(gen) else { return nil }
+        cyRemoteLock.lock()
+        defer { cyRemoteLock.unlock() }
+        guard let (proc, _) = activeRemote(), jsn_begin(proc) else { return nil }
+        defer { jsn_end() }
+        return body()
+    }
+
+    private func installNativeBridge(into ctx: JSContext, gen: UInt64, name: String) {
+        // Logs a native error message and turns it into true / false for JS.
+        let report: (String, String?) -> NSNumber = { [weak self] op, error in
+            if let error { self?.log("[\(name)] \(op): \(error)") }
+            return NSNumber(value: error == nil)
+        }
+
+        let call: @convention(block) (JSValue, JSValue) -> Any? = { [weak self] fnVal, argsVal in
+            guard let self else { return nil }
+            let fn = self.jsString(fnVal)
+            let count = argsVal.isArray ? Int(argsVal.forProperty("length").toInt32()) : 0
+            guard !fn.isEmpty, count <= 8 else {
+                self.log("[\(name)] r_call: need a function name and at most 8 arguments")
+                return nil
+            }
+            var args = [UInt64](repeating: 0, count: 8)
+            for i in 0..<count { args[i] = self.jsToU64(argsVal.atIndex(i)) }
+            return self.withNative(gen) { () -> String? in
+                var result: UInt64 = 0
+                guard fn.withCString({ jsn_call($0, args, &result) }) else {
+                    self.log("[\(name)] r_call failed: \(fn)")
+                    return nil
+                }
+                return self.hexString(result)
+            }
+        }
+        install("r_call", call, in: ctx)
+
+        let swizzle: @convention(block) (JSValue, JSValue, JSValue, JSValue) -> NSNumber = { [weak self] c, s, dc, ds in
+            guard let self else { return false }
+            let (cls, sel, donorCls, donorSel) = (self.jsString(c), self.jsString(s), self.jsString(dc), self.jsString(ds))
+            guard !cls.isEmpty, !sel.isEmpty, !donorCls.isEmpty, !donorSel.isEmpty else {
+                return report("r_swizzle", "needs four strings")
+            }
+            return self.withNative(gen) {
+                report("r_swizzle \(cls) \(sel)", jsn_swizzle(cls, sel, donorCls, donorSel))
+            } ?? false
+        }
+        install("r_swizzle", swizzle, in: ctx)
+
+        let unswizzle: @convention(block) (JSValue, JSValue) -> NSNumber = { [weak self] c, s in
+            guard let self else { return false }
+            let (cls, sel) = (self.jsString(c), self.jsString(s))
+            return self.withNative(gen) {
+                report("r_unswizzle \(cls) \(sel)", jsn_unswizzle(cls, sel))
+            } ?? false
+        }
+        install("r_unswizzle", unswizzle, in: ctx)
+
+        let unswizzleAll: @convention(block) () -> NSNumber = { [weak self] in
+            self?.withNative(gen) { report("r_unswizzle_all", jsn_unswizzle_all()) } ?? false
+        }
+        install("r_unswizzle_all", unswizzleAll, in: ctx)
+
+        let read: @convention(block) (JSValue, JSValue) -> Any? = { [weak self] addrVal, lenVal in
+            guard let self else { return nil }
+            let addr = self.jsToU64(addrVal)
+            let len = self.jsToU64(lenVal)
+            guard addr != 0, len > 0, len <= 4096 else { return nil }
+            return self.withNative(gen) { () -> String? in
+                var bytes = [UInt8](repeating: 0, count: Int(len))
+                guard jsn_read(addr, &bytes, len) else { return nil }
+                return bytes.map { String(format: "%02x", $0) }.joined()
+            }
+        }
+        install("r_read", read, in: ctx)
+
+        let read64: @convention(block) (JSValue) -> Any? = { [weak self] addrVal in
+            guard let self else { return nil }
+            let addr = self.jsToU64(addrVal)
+            guard addr != 0 else { return nil }
+            return self.withNative(gen) { () -> String? in
+                var value: UInt64 = 0
+                guard jsn_read(addr, &value, 8) else { return nil }
+                return self.hexString(value)
+            }
+        }
+        install("r_read64", read64, in: ctx)
+
+        let string: @convention(block) (JSValue) -> Any? = { [weak self] value in
+            guard let self else { return nil }
+            let ptr = self.jsToU64(value)
+            return self.withNative(gen) { jsn_string(ptr) }
+        }
+        install("r_string", string, in: ctx)
+
+        let className: @convention(block) (JSValue) -> Any? = { [weak self] value in
+            guard let self else { return nil }
+            let ptr = self.jsToU64(value)
+            return self.withNative(gen) { jsn_class_name(ptr) }
+        }
+        install("r_class_name", className, in: ctx)
+
+        let methods: @convention(block) (JSValue) -> Any? = { [weak self] value in
+            guard let self else { return nil }
+            let cls = self.jsString(value)
+            guard !cls.isEmpty else { return nil }
+            return self.withNative(gen) { jsn_methods(cls) }
+        }
+        install("r_methods", methods, in: ctx)
     }
 
     private func makeTimer(fn: JSValue, delay: JSValue, repeating: Bool, gen: UInt64) -> NSNumber {

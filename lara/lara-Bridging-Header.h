@@ -26,6 +26,7 @@
 #import "screentime.h"
 #import "diagclean.h"
 #import "classes/cyanide_home/CHome.h"
+#import "classes/JSNative.h"
 NSString *lara_flexclock(RemoteCall *proc, bool enabled, bool animated,
                          double height, double offset, NSString *tintHex, bool seconds);
 NSString *lara_live_gravity(RemoteCall *proc, bool enabled, double strength, double bounce);
