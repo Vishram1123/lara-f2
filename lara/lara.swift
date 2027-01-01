@@ -215,7 +215,7 @@ struct lara: App {
                 _ = CyanideHomeURLHandler.handle(url)
             }
             .onAppear {
-                let isAutorun = CommandLine.arguments.contains("-autorun") || CommandLine.arguments.contains("-primtest") || CommandLine.arguments.contains("-rcprobe") || CommandLine.arguments.contains("-rctest") || CommandLine.arguments.contains("-rcdump2") || CommandLine.arguments.contains("-rcdump3") || CommandLine.arguments.contains("-lifetest") || CommandLine.arguments.contains("-sysinit") || CommandLine.arguments.contains("-sigtermtest") || CommandLine.arguments.contains("-doubleinit") || CommandLine.arguments.contains("-clear-diagreports")
+                let isAutorun = CommandLine.arguments.contains("-autorun") || CommandLine.arguments.contains("-primtest") || CommandLine.arguments.contains("-rcprobe") || CommandLine.arguments.contains("-rctest") || CommandLine.arguments.contains("-rcdump2") || CommandLine.arguments.contains("-rcdump3") || CommandLine.arguments.contains("-lifetest") || CommandLine.arguments.contains("-sysinit") || CommandLine.arguments.contains("-sigtermtest") || CommandLine.arguments.contains("-doubleinit") || CommandLine.arguments.contains("-clear-diagreports") || CommandLine.arguments.contains("-anecacheprobe")
                 gAutorunMode = isAutorun
                 if isAutorun {
                     let docsPath = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!.path
@@ -305,6 +305,30 @@ struct lara: App {
                                     }
                                     fflush(stdout)
                                     mgr.teardownForLifecycle(reason: "diagclean-done",
+                                                             completion: { exit(success ? 0 : 1) },
+                                                             reinitAfter: false, waitSeconds: 10)
+                                    return
+                                }
+                                if CommandLine.arguments.contains("-anecacheprobe") {
+                                    if success {
+                                        let sx = sbx_escape(ds_get_our_proc())
+                                        print("[anecacheprobe] sbx_escape=\(sx)")
+                                        var st = ane_cache_stats_t()
+                                        let rc = ane_cache_scan(&st)
+                                        print("[anecacheprobe] scan_rc=\(rc) vfs=\(st.ane_vfs_available) complete=\(st.ane_scan_complete) total=\(st.ane_total_bytes) files=\(st.ane_total_files) lara=\(st.lara_clone_bytes) entries=\(st.lara_clone_entries) other=\(st.other_clone_bytes) container=\(st.container_bytes) cfiles=\(st.container_files)")
+                                        if CommandLine.arguments.contains("-anecacheclean") {
+                                            var cs = ane_cache_stats_t()
+                                            let crc = ane_cache_clean(&cs)
+                                            print("[anecacheprobe] clean_rc=\(crc) cleaned=\(cs.cleaned_bytes) items=\(cs.cleaned_items) failed=\(cs.failed_items) vfs=\(cs.ane_vfs_available)")
+                                            var after = ane_cache_stats_t()
+                                            _ = ane_cache_scan(&after)
+                                            print("[anecacheprobe] after total=\(after.ane_total_bytes) lara=\(after.lara_clone_bytes) entries=\(after.lara_clone_entries) other=\(after.other_clone_bytes) container=\(after.container_bytes)")
+                                        }
+                                    } else {
+                                        print("[anecacheprobe] exploit failed")
+                                    }
+                                    fflush(stdout)
+                                    mgr.teardownForLifecycle(reason: "anecacheprobe-done",
                                                              completion: { exit(success ? 0 : 1) },
                                                              reinitAfter: false, waitSeconds: 10)
                                     return

@@ -52,7 +52,7 @@ struct CreditsView: View {
                     LinkCreditCell(name: "cool3401", description: "iPad 9 / A13 kread retries and OTA launchd RemoteCall fallback", url: "https://github.com/cool3401") {
                         LinkCreditIcon(url: "https://github.com/cool3401.png")
                     }
-                    LinkCreditCell(name: "lxreeeeeeeeenz", description: "Bounded MTE resume retry and RemoteCall shmem LRU work", url: "https://github.com/lxreeeeeeeeenz") {
+                    LinkCreditCell(name: "lxreeeeeeeeenz", description: "Bounded MTE resume retry and RemoteCall shmem LRU work; cross-app tweak RFC and jinsb API compatibility bridge (PR #10)", url: "https://github.com/lxreeeeeeeeenz") {
                         LinkCreditIcon(url: "https://github.com/lxreeeeeeeeenz.png")
                     }
                     LinkCreditCell(name: "remontsuri", description: "RemoteCall shmem page cache LRU eviction", url: "https://github.com/remontsuri") {

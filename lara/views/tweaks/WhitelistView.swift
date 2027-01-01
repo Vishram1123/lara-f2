@@ -17,6 +17,7 @@ private typealias SQLStep = @convention(c) (OpaquePointer?) -> Int32
 private typealias SQLFinalize = @convention(c) (OpaquePointer?) -> Int32
 private typealias SQLColumnInt64 = @convention(c) (OpaquePointer?, Int32) -> Int64
 private typealias SQLBusyTimeout = @convention(c) (OpaquePointer?, Int32) -> Int32
+private typealias SQLDBReadonly = @convention(c) (OpaquePointer?, UnsafePointer<CChar>?) -> Int32
 
 struct WhitelistView: View {
     @ObservedObject private var mgr = laramgr.shared
@@ -191,6 +192,10 @@ struct WhitelistView: View {
     private func elevate(_ path: String, st: stat, requiredBits: mode_t) -> Bool {
         let uid = getuid()
         let gid = getgid()
+        let clearRC = path.withCString { apfs_clear_immutable($0) }
+        if clearRC != 0 {
+            log("clear immutable failed: \(path) rc=\(clearRC)")
+        }
         if st.st_uid != uid || st.st_gid != gid {
             guard mgr.apfsown(path: path, uid: UInt32(uid), gid: UInt32(gid)) else {
                 log("chown failed: \(path)")
@@ -318,17 +323,25 @@ struct WhitelistView: View {
         return nil
     }
 
-    private func elevateMISDB(_ path: String) -> [ElevatedPath] {
+    private func elevateMISDB(_ path: String) -> (saved: [ElevatedPath], error: String?) {
         var saved: [ElevatedPath] = []
-        let dirChain = [
-            "/private/var/MobileDevice",
-            "/private/var/MobileDevice/ProvisioningProfiles",
-        ]
+        // Elevate the actual parent chain of the selected mis.db candidate
+        // (candidates live under different directories), not just a hardcoded
+        // /private/var/MobileDevice path.
+        var dirChain: [String] = []
+        var cur = (path as NSString).deletingLastPathComponent
+        for _ in 0..<2 {
+            if !cur.isEmpty && cur != "/" {
+                dirChain.append(cur)
+                cur = (cur as NSString).deletingLastPathComponent
+            }
+        }
+        dirChain.reverse()
         for d in dirChain {
             if let (st, err) = statPath(d), err == 0 {
                 guard elevate(d, st: st, requiredBits: 0o700) else {
                     restoreElevated(saved)
-                    return []
+                    return ([], "could not elevate directory \(d)")
                 }
                 saved.append(ElevatedPath(path: d, st: st))
             }
@@ -337,12 +350,12 @@ struct WhitelistView: View {
             if let (st, err) = statPath(p), err == 0 {
                 guard elevate(p, st: st, requiredBits: 0o600) else {
                     restoreElevated(saved)
-                    return []
+                    return ([], "could not elevate file \(p)")
                 }
                 saved.append(ElevatedPath(path: p, st: st))
             }
         }
-        return saved
+        return (saved, nil)
     }
 
     private func restoreElevated(_ saved: [ElevatedPath]) {
@@ -351,11 +364,32 @@ struct WhitelistView: View {
         }
     }
 
-    private func withMISDBAccess<T>(_ path: String, _ body: () -> T) -> T? {
-        let saved = elevateMISDB(path)
-        guard !saved.isEmpty || statPath(path)?.1 == 0 else { return nil }
-        defer { restoreElevated(saved) }
-        return body()
+    private func logMISDBWritableState(_ path: String) {
+        for p in [path, path + "-wal", path + "-shm"] {
+            if let res = statPath(p) {
+                let (st, err) = res
+                if err == 0 {
+                    let accessRC = access(p, W_OK)
+                    log("mis.db diag \(p): \(describeStat(st)) flags=0x\(String(st.st_flags, radix: 16)) accessW=\(accessRC) errno=\(errno)")
+                } else {
+                    log("mis.db diag \(p): missing errno=\(err)")
+                }
+            }
+        }
+        let dir = (path as NSString).deletingLastPathComponent
+        let dirAccess = access(dir, W_OK | X_OK)
+        log("mis.db diag dir \(dir): accessWX=\(dirAccess) errno=\(errno)")
+    }
+
+    private func withMISDBAccess<T>(_ path: String, _ body: () -> T) -> (value: T?, error: String?) {
+        let elev = elevateMISDB(path)
+        if let error = elev.error {
+            log("mis.db elevation failed: \(error)")
+            return (nil, error)
+        }
+        defer { restoreElevated(elev.saved) }
+        logMISDBWritableState(path)
+        return (body(), nil)
     }
 
     private struct SQLiteAPI {
@@ -369,6 +403,7 @@ struct WhitelistView: View {
         let finalize: SQLFinalize
         let columnInt64: SQLColumnInt64
         let busyTimeout: SQLBusyTimeout
+        let dbReadonly: SQLDBReadonly
 
         static func load() -> SQLiteAPI? {
             guard let h = dlopen("/usr/lib/libsqlite3.dylib", RTLD_NOW) else {
@@ -386,13 +421,14 @@ struct WhitelistView: View {
                   let s = sym("sqlite3_step", SQLStep.self),
                   let fin = sym("sqlite3_finalize", SQLFinalize.self),
                   let col = sym("sqlite3_column_int64", SQLColumnInt64.self),
-                  let bt = sym("sqlite3_busy_timeout", SQLBusyTimeout.self) else {
+                  let bt = sym("sqlite3_busy_timeout", SQLBusyTimeout.self),
+                  let ro = sym("sqlite3_db_readonly", SQLDBReadonly.self) else {
                 dlclose(h)
                 return nil
             }
             return SQLiteAPI(handle: h, openV2: o, close: c, errmsg: e, free: f,
                              prepareV2: p, step: s, finalize: fin,
-                             columnInt64: col, busyTimeout: bt)
+                             columnInt64: col, busyTimeout: bt, dbReadonly: ro)
         }
     }
 
@@ -432,6 +468,24 @@ struct WhitelistView: View {
             return (nil, "open rc=\(rc) \(msg)")
         }
         _ = api.busyTimeout(db, 2000)
+        if let d = db, "main".withCString({ api.dbReadonly(d, $0) }) == 1 {
+            let msg = api.errmsg(d).map { String(cString: $0) } ?? "readonly"
+            _ = api.close(d)
+            return (nil, "sqlite opened read-only after elevation (\(msg))")
+        }
+        return (db, nil)
+    }
+
+    private func openMISDBReadOnly(_ path: String, _ api: SQLiteAPI) -> (OpaquePointer?, String?) {
+        var db: OpaquePointer?
+        let flags: Int32 = 0x00000001 | 0x00010000 // READONLY | FULLMUTEX
+        let rc = path.withCString { api.openV2($0, &db, flags, nil) }
+        if rc != 0 {
+            let msg = db.flatMap { api.errmsg($0) }.map { String(cString: $0) } ?? "rc=\(rc)"
+            if let d = db { _ = api.close(d) }
+            return (nil, "open readonly rc=\(rc) \(msg)")
+        }
+        _ = api.busyTimeout(db, 2000)
         return (db, nil)
     }
 
@@ -456,17 +510,197 @@ struct WhitelistView: View {
             return "mis.db found at \(path) but libsqlite3.dylib unavailable"
         }
         defer { dlclose(api.handle) }
-        let result = withMISDBAccess(path) { () -> String in
+        let accessResult = withMISDBAccess(path) { () -> String in
             let opened = openMISDB(path, api)
-            guard let db = opened.0 else {
-                return "mis.db open failed: \(opened.1 ?? "unknown")"
+            if let db = opened.0 {
+                defer { _ = api.close(db) }
+                let summary = misDBSummary(db, api)
+                log("mis.db status: \(summary)")
+                return "\(path)\n\(summary)"
+            }
+            // Sandbox may block POSIX writes even after elevation (iOS 27).
+            // Reading through a READONLY handle still gives a useful status.
+            let ro = openMISDBReadOnly(path, api)
+            guard let db = ro.0 else {
+                return "mis.db open failed: \(opened.1 ?? "unknown"); readonly: \(ro.1 ?? "unknown")"
             }
             defer { _ = api.close(db) }
             let summary = misDBSummary(db, api)
-            log("mis.db status: \(summary)")
-            return "\(path)\n\(summary)"
+            log("mis.db status (read-only): \(summary)")
+            return "\(path)\n\(summary)\n(direct write blocked; Patch will use VFS copy-back)"
         }
-        return result ?? "mis.db access failed (could not elevate \(path))"
+        if let err = accessResult.error {
+            return "mis.db access failed: \(err)"
+        }
+        return accessResult.value ?? "mis.db access failed (could not elevate \(path))"
+    }
+
+    private func runMISDBClear(_ db: OpaquePointer, _ api: SQLiteAPI, path: String) -> String {
+        let before = misDBSummary(db, api)
+        log("mis.db before: \(before)")
+
+        var errors: [String] = []
+        if path.hasPrefix(NSTemporaryDirectory()) {
+            // The temp copy owns the WAL files: fold WAL into the main DB and
+            // switch to rollback journal so the final main copy has no WAL.
+            _ = sqlRun(db, api, "PRAGMA journal_mode=DELETE;")
+        }
+        let statements = [
+            "DELETE FROM banned_profile_uuids;",
+            "DELETE FROM banned_cdhashes;",
+            "UPDATE online_auth SET is_rejected=0, is_rejected_by_whole_profile=0 WHERE is_rejected != 0 OR is_rejected_by_whole_profile != 0;",
+            "PRAGMA wal_checkpoint(TRUNCATE);",
+        ]
+        for sql in statements {
+            if let err = sqlRun(db, api, sql) {
+                // Older schemas may not have all tables; keep going.
+                log("mis.db statement failed: \(sql) -> \(err)")
+                if !err.contains("no such table") && !sql.hasPrefix("PRAGMA") {
+                    errors.append(err)
+                }
+            }
+        }
+        let after = misDBSummary(db, api)
+        log("mis.db after: \(after)")
+        if !errors.isEmpty {
+            return "mis.db clear had errors: \(errors.joined(separator: "; ")); before: \(before); after: \(after)"
+        }
+        return "mis.db cleared (\(before) -> \(after))"
+    }
+
+    /// Sandbox blocks POSIX writes to /private/var/MobileDevice on some iOS 27
+    /// devices (EPERM even after apfs_own/apfs_mod, st_flags=0). SQLite can
+    /// still READ the DB, so copy main+wal into our tmp dir, apply the cleanup
+    /// there, then write the merged main DB back through the VFS page-cache
+    /// overwrite. Finally drop the original -wal and reset -shm so stale frames
+    /// cannot replay the bans over the patched DB.
+    private func clearMISDBViaVFS(path: String, api: SQLiteAPI) -> String {
+        guard mgr.vfsready else {
+            return "mis.db direct write blocked and VFS not ready"
+        }
+        let fm = FileManager.default
+        let workDir = NSTemporaryDirectory() + "misdb_work_\(arc4random()).tmp"
+        do {
+            try fm.createDirectory(atPath: workDir, withIntermediateDirectories: true)
+        } catch {
+            return "mis.db temp dir failed: \(error.localizedDescription)"
+        }
+        defer { try? fm.removeItem(atPath: workDir) }
+
+        let workPath = workDir + "/mis.db"
+        do {
+            try fm.copyItem(atPath: path, toPath: workPath)
+        } catch {
+            return "mis.db copy failed: \(error.localizedDescription)"
+        }
+        let srcWAL = path + "-wal"
+        if fm.fileExists(atPath: srcWAL) {
+            do {
+                try fm.copyItem(atPath: srcWAL, toPath: workPath + "-wal")
+            } catch {
+                return "mis.db WAL copy failed: \(error.localizedDescription)"
+            }
+        }
+        // Do not copy -shm: SQLite rebuilds the wal-index for the temp copy.
+
+        let opened = openMISDB(workPath, api)
+        guard let db = opened.0 else {
+            return "mis.db copy open failed: \(opened.1 ?? "unknown")"
+        }
+        let before = misDBSummary(db, api)
+        let result = runMISDBClear(db, api, path: workPath)
+        let after = misDBSummary(db, api)
+        _ = api.close(db)
+        log("mis.db vfs copy result: \(result); before: \(before); after: \(after)")
+        if result.contains("had errors") || result.contains("open failed") {
+            return result + " (temp copy)"
+        }
+
+        guard let finalData = try? Data(contentsOf: URL(fileURLWithPath: workPath)), !finalData.isEmpty else {
+            return "mis.db temp copy unreadable"
+        }
+        log("mis.db vfs writing \(finalData.count) bytes back to \(path)")
+        guard mgr.vfsoverwritefromlocalpath(target: path, source: workPath) else {
+            return "mis.db clear failed: VFS overwrite failed (before: \(before); copy after: \(after))"
+        }
+
+        let wal = path + "-wal"
+        if fm.fileExists(atPath: wal) {
+            let rc = wal.withCString { vfs_resizefile($0, 0) }
+            log("mis.db vfs -wal reset rc=\(rc)")
+        }
+        let shm = path + "-shm"
+        if fm.fileExists(atPath: shm) {
+            let rc = shm.withCString { vfs_zerofile($0) }
+            log("mis.db vfs -shm zero rc=\(rc)")
+        }
+
+        var verify = "verify unavailable"
+        let ro = openMISDBReadOnly(path, api)
+        if let vdb = ro.0 {
+            verify = misDBSummary(vdb, api)
+            _ = api.close(vdb)
+        } else {
+            verify = "verify open failed: \(ro.1 ?? "unknown")"
+        }
+        log("mis.db vfs verify: \(verify)")
+        return "mis.db cleared via VFS (\(before) -> \(verify))"
+    }
+
+    /// Run the SQLite cleanup directly on the live mis.db inside the Vesper-style
+    /// directory-vnode path window when the sandbox denies writes to
+    /// /private/var/MobileDevice/ProvisioningProfiles (EPERM, not DAC).
+    private func clearMISDBWithPathWindow(path: String, api: SQLiteAPI) -> String {
+        let elev = elevateMISDB(path)
+        if let err = elev.error {
+            log("mis.db elevation failed: \(err)")
+            return "mis.db access failed: \(err)"
+        }
+        defer { restoreElevated(elev.saved) }
+        logMISDBWritableState(path)
+
+        let dir = (path as NSString).deletingLastPathComponent
+        let parent = (dir as NSString).deletingLastPathComponent
+        let candidates: [(String, String)] = [
+            (parent, "/private/var/mobile"),
+            (dir, "/private/var/tmp"),
+            (parent, "/private/var/tmp"),
+        ]
+        var lastError = "direct write blocked"
+        for (windowDir, standIn) in candidates {
+            let openRC = windowDir.withCString { d in
+                standIn.withCString { s in vfs_path_window_open(d, s) }
+            }
+            log("mis.db window \(windowDir) -> \(standIn) open rc=\(openRC)")
+            if openRC != 0 {
+                lastError = "window open failed \(windowDir)->\(standIn) rc=\(openRC)"
+                continue
+            }
+            errno = 0
+            let probe = open(path, O_RDWR)
+            if probe < 0 {
+                let e = errno
+                lastError = "window probe O_RDWR errno=\(e) \(String(cString: strerror(e)))"
+                log("mis.db window probe failed: \(lastError)")
+                _ = vfs_path_window_close()
+                continue
+            }
+            close(probe)
+            let opened = openMISDB(path, api)
+            guard let db = opened.0 else {
+                lastError = opened.1 ?? "unknown"
+                log("mis.db window sqlite open failed: \(lastError)")
+                _ = vfs_path_window_close()
+                continue
+            }
+            let msg = runMISDBClear(db, api, path: path)
+            _ = api.close(db)
+            let closeRC = vfs_path_window_close()
+            log("mis.db window closed rc=\(closeRC)")
+            log("mis.db clear result: \(msg)")
+            return msg
+        }
+        return "mis.db access failed: direct write blocked; path window failed (\(lastError))"
     }
 
     private func clearMISDB() -> String {
@@ -479,39 +713,26 @@ struct WhitelistView: View {
             return "libsqlite3.dylib unavailable"
         }
         defer { dlclose(api.handle) }
-        let result = withMISDBAccess(path) { () -> String in
+
+        // Try direct SQLite first (works when APFS ownership alone was the blocker).
+        let direct = withMISDBAccess(path) { () -> String in
             let opened = openMISDB(path, api)
             guard let db = opened.0 else {
-                return "mis.db open failed: \(opened.1 ?? "unknown")"
+                log("mis.db direct open unavailable: \(opened.1 ?? "unknown")")
+                return ""
             }
             defer { _ = api.close(db) }
-            let before = misDBSummary(db, api)
-            log("mis.db before: \(before)")
-
-            var errors: [String] = []
-            let statements = [
-                "DELETE FROM banned_profile_uuids;",
-                "DELETE FROM banned_cdhashes;",
-                "UPDATE online_auth SET is_rejected=0, is_rejected_by_whole_profile=0 WHERE is_rejected != 0 OR is_rejected_by_whole_profile != 0;",
-                "PRAGMA wal_checkpoint(TRUNCATE);",
-            ]
-            for sql in statements {
-                if let err = sqlRun(db, api, sql) {
-                    // Older schemas may not have all tables; keep going.
-                    log("mis.db statement failed: \(sql) -> \(err)")
-                    if !err.contains("no such table") && !sql.hasPrefix("PRAGMA") {
-                        errors.append(err)
-                    }
-                }
-            }
-            let after = misDBSummary(db, api)
-            log("mis.db after: \(after)")
-            if !errors.isEmpty {
-                return "mis.db clear had errors: \(errors.joined(separator: "; ")); before: \(before); after: \(after)"
-            }
-            return "mis.db cleared (\(before) -> \(after))"
+            return runMISDBClear(db, api, path: path)
         }
-        let msg = result ?? "mis.db access failed (could not elevate \(path))"
+        if let err = direct.error {
+            log("mis.db elevation failed: \(err)")
+        }
+        if let msg = direct.value, !msg.isEmpty {
+            log("mis.db clear result (direct): \(msg)")
+            return msg
+        }
+
+        let msg = clearMISDBWithPathWindow(path: path, api: api)
         log("mis.db clear result: \(msg)")
         return msg
     }

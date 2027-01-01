@@ -337,7 +337,7 @@ class Logger: ObservableObject {
     }
 
     private let mustkeepPrefixes = [
-        "[terminus]", "[libkrw]", "(offs)", "(ds)", "[run]", "[remote]",
+        "[terminus]", "[libkrw]", "(offs)", "(ds)", "[run]", "[remote]", "[aneclean]",
         "[lifecycle]", "[unblacklist]", "[mte_fix]", "(sbx)", "(rc)",
     ]
 

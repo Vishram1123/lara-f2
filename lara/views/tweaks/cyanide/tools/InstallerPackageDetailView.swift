@@ -15,6 +15,8 @@ struct InstallerPackageDetailView: View {
     @ObservedObject private var store = RepoTweaksStore.shared
     @State private var values: [String: String] = [:]
     @State private var params: [JSTweakParam] = []
+    @State private var working = false
+    @State private var status: String?
 
     var body: some View {
         List {
@@ -96,6 +98,49 @@ struct InstallerPackageDetailView: View {
                 } header: {
                     HeaderLabel(text: "Open", icon: "arrow.up.forward.app")
                 }.laraCardRow()
+            } else if package.kind == .repoTweak, let url = package.repoURL, let tid = package.repoTweakID,
+                      let (_, tweak) = store.tweak(url: url, tweakID: tid) {
+                let installed = store.isInstalled(url: url, tweakID: tid)
+                let key = RepoTweaksStore.storageKey(url: url, tweakID: tid)
+                let running = store.runningKeys.contains(key)
+                Section {
+                    Toggle(isOn: Binding(
+                        get: { installed },
+                        set: { on in setRepoTweakEnabled(on, url: url, tweak: tweak) }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Enabled")
+                            Text(L(running ? "Running" : (installed ? (mgr.rcready ? "Enabled" : "Enabled · waiting for RemoteCall") : "Disabled")))
+                                .font(.caption)
+                                .foregroundColor(running ? .green : .secondary)
+                        }
+                    }
+                    .disabled(working || (!installed && (!mgr.rcready || !mgr.dsready || package.installDisabledReason != nil)))
+                    if working {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("Applying…").font(.caption).foregroundColor(.secondary)
+                        }
+                    }
+                    if let status, !status.isEmpty {
+                        Text(L(status)).font(.caption).foregroundColor(.secondary)
+                    }
+                    if installed {
+                        Button {
+                            restartRepoTweak(url: url, tweak: tweak)
+                        } label: {
+                            Label("Restart", systemImage: "arrow.clockwise")
+                        }
+                        .disabled(working || !mgr.rcready || !mgr.dsready || package.installDisabledReason != nil)
+
+                    }
+                } header: {
+                    HeaderLabel(text: "Tweak", icon: "switch.2")
+                } footer: {
+                    if !mgr.rcready {
+                        Text("JavaScript tweaks need an open SpringBoard RemoteCall session.")
+                    }
+                }.laraCardRow()
             } else {
                 let installed = package.isInstalled
                 let intent = queue.intent(for: package)
@@ -127,11 +172,47 @@ struct InstallerPackageDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             guard package.kind == .repoTweak,
-                  let url = package.repoURL, let tid = package.repoTweakID,
-                  let script = store.cachedScript(url: url, tweakID: tid) else { return }
-            let parsed = JSTweakParams.parse(script)
+                  let url = package.repoURL, let tid = package.repoTweakID else { return }
+            let parsed = store.params(url: url, tweakID: tid)
+            guard !parsed.isEmpty || store.cachedScript(url: url, tweakID: tid) != nil else { return }
             params = parsed
             values = JSTweakParams.defaultValues(for: parsed, existing: store.values(url: url, tweakID: tid))
+        }
+    }
+
+    private func restartRepoTweak(url: String, tweak: RepoTweakEntry) {
+        guard !working else { return }
+        guard mgr.dsready, mgr.rcready, !mgr.appInBackground else {
+            status = "RemoteCall is not ready. Initialize it first."
+            return
+        }
+        working = true
+        store.setValues(values, url: url, tweakID: tweak.id)
+        store.installTweak(url: url, tweak: tweak) { ok in
+            working = false
+            status = ok ? "Restarted." : "Failed to restart. Check the log."
+        }
+    }
+
+    private func setRepoTweakEnabled(_ on: Bool, url: String, tweak: RepoTweakEntry) {
+        guard !working else { return }
+        if on {
+            guard mgr.dsready, mgr.rcready, !mgr.appInBackground else {
+                status = "RemoteCall is not ready. Initialize it first."
+                return
+            }
+            working = true
+            store.setValues(values, url: url, tweakID: tweak.id)
+            store.installTweak(url: url, tweak: tweak) { ok in
+                working = false
+                status = ok ? "Enabled and running." : "Failed to run. Check the log."
+            }
+        } else {
+            working = true
+            store.uninstallTweak(url: url, tweakID: tweak.id) {
+                working = false
+                status = "Disabled."
+            }
         }
     }
 

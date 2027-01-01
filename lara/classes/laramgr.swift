@@ -32,11 +32,24 @@ private func clearImmutableForOverwriteIfNeeded(path: String) -> String? {
 
     if majorVersion >= 17 {
         let fm = FileManager.default
-        if fm.isWritableFile(atPath: path) { return nil }
+        // access(W_OK) can report writable while open(O_WRONLY) still returns
+        // EPERM on an immutable/append-only vnode (MobileGestalt on 27.x).
+        // Check st_flags as well as isWritableFile and clear immutable flags
+        // before giving up on elevation.
+        var st = stat()
+        let flagMask = UInt32(UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND | UF_DATAVAULT)
+        let hasFlags = stat(path, &st) == 0 && (st.st_flags & flagMask) != 0
+        print("(sbxwrite) precheck \(path) stat=\(stat(path, &st)) uid=\(st.st_uid) gid=\(st.st_gid) mode=0\(String(st.st_mode, radix: 8)) flags=0x\(String(st.st_flags, radix: 16)) hasFlags=\(hasFlags) isWritable=\(fm.isWritableFile(atPath: path))")
+        fflush(stdout)
+        if fm.isWritableFile(atPath: path) && !hasFlags { return nil }
+        let clearRC = hasFlags ? path.withCString { apfs_clear_immutable($0) } : 0
+        print("(sbxwrite) clearImmutable rc=\(clearRC) after flags=0x\(String((stat(path, &st) == 0 ? st.st_flags : 0), radix: 16))")
+        fflush(stdout)
+        if fm.isWritableFile(atPath: path) && clearRC == 0 { return nil }
         let r1 = path.withCString { apfs_own($0, 501, 501) }
         let r2 = path.withCString { apfs_mod($0, UInt16(S_IFREG | 0o644)) }
         if r1 != 0 || r2 != 0 {
-            return "apfs_own/apfs_mod failed: own=\(r1) mod=\(r2)"
+            return "apfs_own/apfs_mod failed: own=\(r1) mod=\(r2) flags=\(clearRC)"
         }
         return nil
     }
@@ -158,9 +171,16 @@ final class laramgr: ObservableObject {
     var pendingTeardownWaitSeconds: Double = 3.0
     var respringInProgress: Bool = false
     @Published private(set) var backgroundSuspendInFlight = false
+    @Published private(set) var carrierResumeInFlight = false
     private let sceneResume = SceneResume()
     private var dsRunSignal: DispatchSemaphore?
-    var sceneTransitioning: Bool { backgroundSuspendInFlight || sceneResume.running }
+    var sceneTransitioning: Bool { backgroundSuspendInFlight || sceneResume.running || carrierResumeInFlight }
+
+    /// Serializes ANE cache scan/clean with lifecycle suspend/resume/teardown on
+    /// the same queue that owns ds_suspend_carrier/ds_resume_carrier/ds_fini.
+    func runANEExclusive(_ block: @escaping () -> Void) {
+        cleanupQueue.async(execute: block)
+    }
     
     static let shared = laramgr()
     static let fontpath = "/System/Library/Fonts/Core/SFUI.ttf"
@@ -470,6 +490,7 @@ final class laramgr: ObservableObject {
         }
         lifecycleTeardownInFlight = true
         sceneResume.invalidate()
+        carrierResumeInFlight = false
         bumpLifecycleGeneration()
         ch_remote_begin_drain()
         let hadDs = dsready || ds_is_ready()
@@ -500,6 +521,8 @@ final class laramgr: ObservableObject {
         print("[lifecycle] perform teardown begin reason=\(reason) hadDs=\(hadDs) hadRc=\(hadRc) proc=\(proc != nil) yt=\(yt != nil)")
         fflush(stdout)
         let sem = DispatchSemaphore(value: 0)
+        ane_cache_request_cancel()
+        carrierResumeInFlight = false
         cleanupQueue.async {
             print("[lifecycle] cleanupQueue: destroy remote call begin")
             fflush(stdout)
@@ -550,6 +573,8 @@ final class laramgr: ObservableObject {
         sceneResume.invalidate()
         bumpLifecycleGeneration()
         ch_remote_begin_drain()
+        ane_cache_request_cancel()
+        carrierResumeInFlight = false
         ds_request_cancel()
         if dsrunning, let signal = dsRunSignal {
             // ds_run may still be touching ANE/KRW state; wait briefly for it
@@ -612,6 +637,7 @@ final class laramgr: ObservableObject {
         axonLiteHoldSkipped = false
         stageStripHoldSkipped = false
         backgroundSuspendInFlight = true
+        carrierResumeInFlight = false
         sceneResume.invalidate(suspended: dsready)
         bumpLifecycleGeneration()
         ch_remote_begin_drain()
@@ -631,6 +657,7 @@ final class laramgr: ObservableObject {
         print("[lifecycle] suspendForBackground begin hadRc=\(hadRc) proc=\(proc != nil) yt=\(yt != nil)")
         fflush(stdout)
         logmsg("lifecycle background: suspending RemoteCall/carrier (hadRc=\(hadRc)); exploit context preserved")
+        ane_cache_request_cancel()
         cleanupQueue.async { [weak self] in
             // Wait for any in-flight whole SpringBoard operation before
             // touching overlays, clearing session or destroying RemoteCall.
@@ -694,7 +721,9 @@ final class laramgr: ObservableObject {
         let generation = lifecycleGeneration
         let resumeStart = CFAbsoluteTimeGetCurrent()
         let started = sceneResume.start(on: cleanupQueue, operation: { ds_resume_carrier() }) { [weak self] result in
-            guard let self, self.lifecycleGeneration == generation, self.sceneIsActive,
+            guard let self else { return }
+            self.carrierResumeInFlight = false
+            guard self.lifecycleGeneration == generation, self.sceneIsActive,
                   self.dsready, !self.lifecycleTeardownInFlight, !self.backgroundSuspendInFlight else { return }
             self.objectWillChange.send()
             let resumeMs = (CFAbsoluteTimeGetCurrent() - resumeStart) * 1000.0
@@ -746,6 +775,7 @@ final class laramgr: ObservableObject {
         }
         if started {
             wasDsReadyBeforeLifecycle = false
+            carrierResumeInFlight = true
             objectWillChange.send()
             logmsg("lifecycle foreground: resuming on cleanup queue")
         }
@@ -1054,11 +1084,43 @@ final class laramgr: ObservableObject {
     
     private func sbxoverwrite(path: String, data: Data) -> (ok: Bool, message: String) {
         let immutableMessage = clearImmutableForOverwriteIfNeeded(path: path)
-        let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+        var fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
         if fd == -1 {
-            let prefix = immutableMessage.map { "\($0), " } ?? ""
-            return (false, "\(prefix)sbx open failed: errno=\(errno) \(String(cString: strerror(errno)))")
+            let firstErr = errno
+            print("(sbxwrite) open1 failed \(path) errno=\(firstErr) \(String(cString: strerror(firstErr))) data=\(data.count) immutable=\(immutableMessage ?? "nil")")
+            fflush(stdout)
+            // Retry once with a forced kernel-side elevation + immutable flag
+            // clear. On iOS 17+ MobileGestalt can report writable via access()
+            // but open() returns EPERM until APFS flags/ownership are cleared.
+            let clearRC = path.withCString { apfs_clear_immutable($0) }
+            let r1 = path.withCString { apfs_own($0, 501, 501) }
+            let r2 = path.withCString { apfs_mod($0, UInt16(S_IFREG | 0o644)) }
+            if clearRC == 0 || r1 == 0 || r2 == 0 {
+                fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+            }
+            if fd == -1 {
+                let secondErr = errno
+                // Last resort for storage-class protected SystemGroup files
+                // (MobileGestaltCache etc): temporarily install our spare
+                // extension in the target's storage-class bucket and retry.
+                let guardRC = path.withCString { lara_storage_guard_begin($0) }
+                print("(sbxwrite) open2 failed errno=\(secondErr) \(String(cString: strerror(secondErr))) guard=\(guardRC) clear=\(clearRC) own=\(r1) mod=\(r2)")
+                fflush(stdout)
+                if guardRC == 0 {
+                    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+                    let guardedErr = errno
+                    lara_storage_guard_end()
+                    print("(sbxwrite) guarded open fd=\(fd) errno=\(guardedErr) \(String(cString: strerror(guardedErr)))")
+                    fflush(stdout)
+                }
+            }
+            if fd == -1 {
+                let prefix = immutableMessage.map { "\($0), " } ?? ""
+                return (false, "\(prefix)sbx open failed: errno=\(firstErr) \(String(cString: strerror(firstErr))) (retry clear=\(clearRC) own=\(r1) mod=\(r2))")
+            }
         }
+        print("(sbxwrite) opened \(path) bytes=\(data.count)")
+        fflush(stdout)
         defer { close(fd) }
         
         var total = 0

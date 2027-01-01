@@ -1,31 +1,31 @@
 {
-  "name": "lara",
-  "subtitle": "lara-f2 — ANE F2 plane-ID kernel R/W toolbox for iPhone17,5 / iOS 27.0 RC 24A435.",
-  "description": "",
-  "iconURL": "https://raw.githubusercontent.com/rooootdev/lara/refs/heads/main/lara.png",
-  "headerURL": "https://raw.githubusercontent.com/rooootdev/lara/refs/heads/main/icon.png",
-  "website": "https://github.com/rooootdev/lara",
-  "tintColor": "#4185A9",
+  "name": "Better lara-f2",
+  "subtitle": "Better lara-f2 — profile-driven ANE F2 kernel R/W toolbox for iOS 27 (community fork of lara-f2).",
+  "description": "Community-maintained fork of lara-f2 with Terminus runtime, MTE/wide-VA hardening, RemoteCall fixes, ANE cache cleanup, 3 App Bypass and JavaScript tweaks (RepoTweaks / jinsb / QuickLoader). Supported iOS: 27.0–27.2.1. Verified devices and support status are listed in the README.",
+  "iconURL": "https://raw.githubusercontent.com/Eld3rly/lara-f2/main/lara.png",
+  "headerURL": "https://raw.githubusercontent.com/Eld3rly/lara-f2/main/lara.png",
+  "website": "https://github.com/Eld3rly/lara-f2",
+  "tintColor": "#AF52DE",
   "featuredApps": [
     "com.roooot.lara"
   ],
   "apps": [
     {
-      "name": "lara",
+      "name": "Better lara-f2",
       "bundleIdentifier": "com.roooot.lara",
-      "developerName": "rooootdev & lara team",
-      "subtitle": "This is the regular release build for lara.",
-      "localizedDescription": "lara-f2 is an ANE F2 plane-ID kernel R/W research toolbox for iPhone 16e (iPhone17,5) on iOS 27.0 RC 24A435.\nFor more information, see https://github.com/Ping-2o/lara-f2.",
-      "iconURL": "https://raw.githubusercontent.com/rooootdev/lara/refs/heads/main/lara.png",
-      "tintColor": "#5CA399",
+      "developerName": "Eld3rly",
+      "subtitle": "Profile-driven ANE F2 kernel R/W toolbox for iOS 27",
+      "localizedDescription": "Better lara-f2 is a community-maintained fork of lara-f2 for iOS 27.0–27.2.1: Terminus Beta-5 runtime, MTE/wide-VA and RemoteCall hardening (dispatch_sync_f main queue), direct iOS 27 sandbox token/path-window support for Unblacklist mis.db and MobileGestalt overwrite, ANE cache garbage cleanup, 3 App Bypass, Cyanide/Larp customization tweaks, Saved Tweaks and jinsb-compatible JavaScript tweaks (RepoTweaks / QuickLoader).\n\nStable release 2.2.3 (build 180). Use only on hardware you own or are authorized to test.\n\nSource, README and verified devices: https://github.com/Eld3rly/lara-f2",
+      "iconURL": "https://raw.githubusercontent.com/Eld3rly/lara-f2/main/lara.png",
+      "tintColor": "#AF52DE",
       "versions": [
         {
-          "version": "0.1",
-          "date": "2026-05-1",
-          "size": 3450675,
-          "downloadURL": "https://github.com/rooootdev/lara/releases/download/0.1/lara_v0.1.ipa",
-          "localizedDescription": "",
-          "minOSVersion": "16.0"
+          "version": "2.2.3",
+          "date": "2026-12-31",
+          "size": 15188645,
+          "downloadURL": "https://github.com/Eld3rly/lara-f2/releases/latest/download/lara-f2.ipa",
+          "localizedDescription": "2.2.3 (build 180): iOS 27 sandbox token widening + mis.db directory-vnode path window for Unblacklist (direct SQLite writes), MobileGestalt direct POSIX overwrite with UF_DATAVAULT/immutable flag clearing and storage-class guard fallback, safer VFS grow validation/rollback.",
+          "minOSVersion": "27.0"
         }
       ],
       "appPermissions": {}

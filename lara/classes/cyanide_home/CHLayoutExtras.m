@@ -525,14 +525,13 @@ static RCResizeResult rc_resize_icon_view(RCResizeCtx *ctx, uint64_t iconView)
     if (!ctx->invInfo) return RCResizeFailed;   // no invocation: nothing was sent
     r_msg(ctx->invInfo, ctx->selSetTgt, iconView, 0, 0, 0);
     if (!r_last_call_ok()) return RCResizeFailed;
-    r_msg(ctx->invInfo, ctx->selPerform, ctx->selInvoke, 0, 1, 0);
-    if (!r_last_call_ok()) return RCResizeFailed;
+    if (!ch_r_invoke_on_main_wait(ctx->invInfo)) return RCResizeFailed;
     if (ctx->invUpdate) {
         // The layout-refresh follow-up is best-effort: the resize itself is
         // already applied, so a lost reply here doesn't uncount the icon.
         r_msg(ctx->invUpdate, ctx->selSetTgt, iconView, 0, 0, 0);
         if (r_last_call_ok())
-            r_msg(ctx->invUpdate, ctx->selPerform, ctx->selInvoke, 0, 1, 0);
+            (void)ch_r_invoke_on_main_wait(ctx->invUpdate);
     }
     return RCResizeDone;
 }

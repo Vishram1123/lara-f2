@@ -458,8 +458,10 @@ static bool statbar_set_text_fast(uint64_t label, uint64_t textObj)
         gStatBarPerformMainSel = r_sel("performSelectorOnMainThread:withObject:waitUntilDone:");
     }
     if (!gStatBarSetTextSel || !gStatBarPerformMainSel) return false;
-    r_msg(label, gStatBarPerformMainSel, gStatBarSetTextSel, textObj, 1, 0);
-    return true;
+    // Main-thread setText: through CHRemote's dispatch_sync_f path (no
+    // performSelectorOnMainThread deadlock).
+    (void)gStatBarPerformMainSel;
+    return r_msg2_main(label, "setText:", textObj, 0, 0, 0), r_last_main_ok();
 }
 
 static void statbar_release_remote_obj(uint64_t obj)

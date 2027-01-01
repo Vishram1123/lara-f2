@@ -11,6 +11,7 @@ import UniformTypeIdentifiers
 struct QuickLoaderView: View {
     @ObservedObject private var mgr = laramgr.shared
     @ObservedObject private var runtime = QuickLoaderRuntime.shared
+    @AppStorage(QuickLoaderStore.enabledKey) private var enabled = false
 
     @State private var scriptName = ""
     @State private var rawScript = ""
@@ -63,7 +64,7 @@ struct QuickLoaderView: View {
                 HStack {
                     Text("State")
                     Spacer()
-                    Text(L(runtime.running ? "Running" : "Stopped"))
+                    Text(L(runtime.running ? "Running" : (enabled ? (mgr.rcready ? "Enabled" : "Enabled · waiting for RemoteCall") : "Disabled")))
                         .foregroundColor(runtime.running ? .green : .secondary)
                 }
             } header: {
@@ -92,6 +93,7 @@ struct QuickLoaderView: View {
                 Button(role: .destructive) {
                     QuickLoaderStore.clear()
                     QuickLoaderRuntime.shared.stop()
+                    enabled = false
                     scriptName = ""
                     rawScript = ""
                     values = [:]
@@ -126,28 +128,30 @@ struct QuickLoaderView: View {
             }
 
             Section {
-                Button {
-                    run()
-                } label: {
-                    HStack {
-                        Text(runtime.running ? "Restart Script" : "Run Script")
-                        Spacer()
-                        if loading { ProgressView() }
+                Toggle(isOn: Binding(
+                    get: { enabled },
+                    set: { on in setEnabled(on) }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Enabled")
+                        Text(L(runtime.running ? "Running" : (enabled ? (mgr.rcready ? "Enabled" : "Enabled · waiting for RemoteCall") : "Disabled")))
+                            .font(.caption)
+                            .foregroundColor(runtime.running ? .green : .secondary)
                     }
                 }
-                .disabled(!canRun)
-
-                Button(role: .destructive) {
-                    QuickLoaderRuntime.shared.stop {
-                        status = "Stopped."
-                        mgr.logmsg("(quickloader) stopped")
+                .disabled(loading || (rawScript.isEmpty && !enabled))
+                if loading {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("Applying…").font(.caption).foregroundColor(.secondary)
                     }
-                } label: {
-                    Label("Stop", systemImage: "stop.fill")
                 }
-                .disabled(!runtime.running)
             } header: {
-                HeaderLabel(text: "Actions", icon: "play.fill")
+                HeaderLabel(text: "Tweak", icon: "switch.2")
+            } footer: {
+                if !mgr.rcready {
+                    Text("QuickLoader needs an open SpringBoard RemoteCall session.")
+                }
             }.laraCardRow()
 
             if let lastRunOK {
@@ -231,11 +235,34 @@ struct QuickLoaderView: View {
         }
     }
 
+    private func setEnabled(_ on: Bool) {
+        if !on {
+            enabled = false
+            QuickLoaderRuntime.shared.stop {
+                status = "Disabled."
+                mgr.logmsg("(quickloader) stopped")
+            }
+            return
+        }
+        guard !rawScript.isEmpty else {
+            enabled = false
+            return
+        }
+        guard mgr.dsready, mgr.rcready, !mgr.appInBackground else {
+            enabled = false
+            status = "RemoteCall is not ready. Initialize it first."
+            return
+        }
+        enabled = true
+        run()
+    }
+
     private func run() {
-        guard canRun else { return }
+        guard !rawScript.isEmpty, mgr.rcready, !loading else { return }
         QuickLoaderStore.values = values
         guard QuickLoaderStore.saveLocalScript(name: scriptName, rawScript: rawScript, values: values) else {
             status = "Script is empty or invalid."
+            enabled = false
             return
         }
         loading = true
@@ -246,7 +273,12 @@ struct QuickLoaderView: View {
         QuickLoaderRuntime.shared.run(script: rawScript, name: scriptName, values: values) { ok in
             loading = false
             lastRunOK = ok
-            status = ok ? "Execution complete." : "Execution failed. Check the log."
+            if !ok {
+                enabled = false
+                status = "Execution failed. Check the log."
+            } else {
+                status = "Running."
+            }
         }
     }
 }
@@ -262,6 +294,22 @@ struct JSTweakParamControl: View {
                 get: { JSTweakParams.boolValue(values[param.name] ?? param.defaultValue) },
                 set: { values[param.name] = $0 ? "true" : "false" }
             ))
+        case .choice:
+            HStack {
+                Text(param.label)
+                Spacer()
+                Picker("", selection: Binding(
+                    get: { values[param.name] ?? param.defaultValue },
+                    set: { values[param.name] = $0 }
+                )) {
+                    ForEach(param.options, id: \.self) { Text($0).tag($0) }
+                }
+                .labelsHidden()
+            }
+        case .note:
+            Text(param.label)
+                .font(.caption)
+                .foregroundColor(.secondary)
         case .text, .color:
             HStack {
                 Text(param.label)

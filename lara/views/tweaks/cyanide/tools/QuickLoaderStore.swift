@@ -18,6 +18,15 @@ final class QuickLoaderRuntime: ObservableObject {
     private init() {}
 
     func run(script: String, name: String, values: [String: String], completion: ((Bool) -> Void)? = nil) {
+        let mgr = laramgr.shared
+        guard mgr.dsready, mgr.rcready, mgr.sbProc != nil,
+              !mgr.appInBackground, !mgr.lifecycleTeardownInFlight,
+              !mgr.backgroundSuspendInFlight, !mgr.sceneTransitioning else {
+            cyLog("QuickLoader: RemoteCall is not ready; script not started")
+            running = false
+            DispatchQueue.main.async { completion?(false) }
+            return
+        }
         let compiled = JSTweakParams.compile(script: script, values: values)
         activeName = name
         running = true
@@ -112,6 +121,7 @@ enum QuickLoaderStore {
         savedJS = compiled.code
         defaults.synchronize()
         cyLog("QuickLoader queued local script: \(scriptName)")
+        TweakProfileStore.shared.notifyExternalDefaultsChanged()
         return true
     }
 
@@ -136,6 +146,7 @@ enum QuickLoaderStore {
         savedJS = compiled.code
         defaults.synchronize()
         cyLog("QuickLoader queued repo script: \(scriptName)")
+        TweakProfileStore.shared.notifyExternalDefaultsChanged()
         return true
     }
 
@@ -146,11 +157,13 @@ enum QuickLoaderStore {
         defaults.removeObject(forKey: sourceRepoURLKey)
         defaults.removeObject(forKey: sourceTweakIDKey)
         defaults.removeObject(forKey: savedJSKey)
+        defaults.set(false, forKey: enabledKey)
         defaults.synchronize()
+        TweakProfileStore.shared.notifyExternalDefaultsChanged()
     }
 
     static func runSavedIfAvailable() {
-        guard !savedJS.isEmpty else { return }
+        guard defaults.bool(forKey: enabledKey), !savedJS.isEmpty else { return }
         let compiled = JSTweakParams.compile(script: rawScript, values: values)
         QuickLoaderRuntime.shared.run(script: rawScript, name: scriptName, values: compiled.values)
     }

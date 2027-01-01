@@ -155,6 +155,9 @@ enum InstallerCatalog {
                 } else {
                     disabled = "Refresh this source before installing."
                 }
+                if let unsupported = tweak.unsupportedMessage, !unsupported.isEmpty {
+                    disabled = unsupported
+                }
                 out.append(InstallerPackage(
                     id: "repo." + key,
                     name: tweak.name,

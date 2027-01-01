@@ -811,6 +811,28 @@ final class TweakProfileStore: ObservableObject {
         return files.contains { $0.hasSuffix(".orig") }
     }
 
+    // MARK: - JS Saved Tweaks (RepoTweaks / QuickLoader)
+
+    /// Enabled RepoTweaks packages (jinsb/JS) that are cached and installed.
+    private var savedRepoTweaks: [(url: String, tweak: RepoTweakEntry)] {
+        let store = RepoTweaksStore.shared
+        var out: [(String, RepoTweakEntry)] = []
+        for source in store.sources {
+            for tweak in source.tweaks where store.isInstalled(url: source.url, tweakID: tweak.id) {
+                out.append((source.url, tweak))
+            }
+        }
+        return out
+    }
+
+    private var savedQuickLoaderActive: Bool {
+        defaults.bool(forKey: QuickLoaderStore.enabledKey) && !QuickLoaderStore.savedJS.isEmpty
+    }
+
+    var savedJSTweakCount: Int {
+        savedRepoTweaks.count + (savedQuickLoaderActive ? 1 : 0)
+    }
+
     // MARK: - Active Saved Tweaks Listing
 
     var activeSavedItems: [SavedTweakItem] {
@@ -1040,6 +1062,34 @@ final class TweakProfileStore: ObservableObject {
             })
         }
 
+        // Phase 2: JS tweaks (RepoTweaks packages + QuickLoader slot).
+        for pair in savedRepoTweaks {
+            let version = pair.tweak.version.isEmpty ? "1.0" : pair.tweak.version
+            items.append(SavedTweakItem(
+                id: "repotweak:" + RepoTweaksStore.storageKey(url: pair.url, tweakID: pair.tweak.id),
+                title: pair.tweak.name,
+                subtitle: "RepoTweaks JS · v\(version)",
+                tier: .springBoard
+            ) { [weak self] in
+                RepoTweaksStore.shared.uninstallTweakSync(url: pair.url, tweakID: pair.tweak.id)
+                self?.notifyExternalDefaultsChanged()
+            })
+        }
+        if savedQuickLoaderActive {
+            let name = QuickLoaderStore.scriptName.isEmpty ? "QuickLoader JS" : QuickLoaderStore.scriptName
+            items.append(SavedTweakItem(
+                id: "quickloader",
+                title: name,
+                subtitle: "QuickLoader JS",
+                tier: .springBoard
+            ) { [weak self] in
+                QuickLoaderRuntime.shared.stop()
+                QuickLoaderStore.clear()
+                self?.defaults.set(false, forKey: QuickLoaderStore.enabledKey)
+                self?.notifyExternalDefaultsChanged()
+            })
+        }
+
         // Phase 1: System / Animation / Camera preference-domain tweaks.
         for (recordID, record) in savedPreferenceRecords.sorted(by: { $0.key < $1.key }) {
             let domain = record["domain"] as? String ?? ""
@@ -1095,6 +1145,9 @@ final class TweakProfileStore: ObservableObject {
         let pcLevel = powercuffLevel
         let prefRecords = savedPreferenceRecords
         let extraIDs = extraActiveIDs
+        let repoTweaksSnapshot = savedRepoTweaks
+        let quickLoaderActive = savedQuickLoaderActive
+        let quickLoaderName = QuickLoaderStore.scriptName
         let applyPersistentPhase1 = persistentNeedsApply
         let hasLivePhase = !phase2Items.isEmpty
         let hasVolatilePhase1 = !volatilePhase1Items.isEmpty
@@ -1136,6 +1189,7 @@ final class TweakProfileStore: ObservableObject {
             ]
             stepCount += rcFlags.filter { $0 }.count
             stepCount += extraIDs.count
+            stepCount += repoTweaksSnapshot.count + (quickLoaderActive ? 1 : 0)
             if pcLevel != "off" { stepCount += 1 }
         }
 
@@ -1781,6 +1835,32 @@ final class TweakProfileStore: ObservableObject {
                     }
                 }
 
+                if !repoTweaksSnapshot.isEmpty || quickLoaderActive {
+                    if canUseRC, mgr.lifecycleGeneration == generation {
+                        DispatchQueue.main.sync {
+                            if !repoTweaksSnapshot.isEmpty {
+                                RepoTweaksStore.shared.runEnabledTweaks()
+                            }
+                            if quickLoaderActive {
+                                QuickLoaderStore.runSavedIfAvailable()
+                            }
+                        }
+                        for pair in repoTweaksSnapshot {
+                            report(pair.tweak.name, .applied, "JS tweak started")
+                        }
+                        if quickLoaderActive {
+                            report(quickLoaderName.isEmpty ? "QuickLoader JS" : quickLoaderName, .applied, "JS tweak started")
+                        }
+                    } else {
+                        for pair in repoTweaksSnapshot {
+                            report(pair.tweak.name, .skipped, "Needs RC")
+                        }
+                        if quickLoaderActive {
+                            report(quickLoaderName.isEmpty ? "QuickLoader JS" : quickLoaderName, .skipped, "Needs RC")
+                        }
+                    }
+                }
+
                 if pcLevel != "off" {
                     if mgr.dsready {
                         guarded("powercuff", "Powercuff") {
@@ -1824,6 +1904,7 @@ final class TweakProfileStore: ObservableObject {
         let sblWasActive = defaults.bool(forKey: "SnowBoardLiteEnabled")
         let liveWPWasActive = defaults.bool(forKey: "LiveWPEnabled")
         let pcWasActive = powercuffLevel != "off"
+        let hasJSTweaks = savedJSTweakCount > 0
         let generation = mgr.lifecycleGeneration
         let canUseRC = mgr.rcready && !mgr.appInBackground && !mgr.lifecycleTeardownInFlight
             && !mgr.backgroundSuspendInFlight && mgr.sbProc != nil && !(mgr.sbProc?.isBroken ?? true)
@@ -1855,6 +1936,14 @@ final class TweakProfileStore: ObservableObject {
                 results.append(TweakBatchResult(name: "Live SpringBoard Tweaks", status: .restored, detail: "Paused (profile kept)"))
             } else {
                 results.append(TweakBatchResult(name: "Live SpringBoard Tweaks", status: .skipped, detail: "Needs RC"))
+            }
+
+            if hasJSTweaks {
+                DispatchQueue.main.sync {
+                    RepoTweaksStore.shared.stopAll()
+                    QuickLoaderRuntime.shared.stop()
+                }
+                results.append(TweakBatchResult(name: "JS Tweaks", status: .restored, detail: "Paused (profile kept)"))
             }
 
             if pcWasActive {
@@ -2061,6 +2150,10 @@ final class TweakProfileStore: ObservableObject {
             // 4. Clear saved tweak states & tweak UserDefaults (leave app settings untouched)
             self.clearInFlight()
             DispatchQueue.main.async {
+                RepoTweaksStore.shared.resetAllTweaks()
+                QuickLoaderRuntime.shared.stop()
+                QuickLoaderStore.clear()
+                self.defaults.set(false, forKey: QuickLoaderStore.enabledKey)
                 let fresh = TweakProfile()
                 self.profile = fresh
                 self.saveLocked(fresh)

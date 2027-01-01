@@ -111,6 +111,8 @@ struct TweaksView: View {
                 .disabled(!mgr.sbxready)
             NavigationLink("Diagnostic Reports", destination: DiagReportsView())
                 .disabled(!mgr.sbxready)
+            NavigationLink("ANE Cache", destination: ANECacheView())
+                .disabled(!mgr.dsready)
             NavigationLink("Custom Overwrite", destination: CustomView(mgr: mgr))
                 .disabled(!mgr.vfsready)
             NavigationLink("OTA Updates", destination: OTAView(mgr: mgr))

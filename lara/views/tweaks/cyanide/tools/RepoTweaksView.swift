@@ -27,17 +27,6 @@ struct RepoTweaksView: View {
                     }
                 }
                 .disabled(store.refreshing || !store.sourcesEnabled || store.sources.isEmpty)
-                Button {
-                    store.runEnabledTweaks()
-                } label: {
-                    Label("Run Enabled Tweaks", systemImage: "play.fill")
-                }
-                .disabled(!store.sourcesEnabled)
-                Button(role: .destructive) {
-                    store.stopAll()
-                } label: {
-                    Label("Stop All Tweaks", systemImage: "stop.fill")
-                }
             } header: {
                 HeaderLabel(text: "Sources", icon: "tray.and.arrow.down.fill")
             } footer: {
@@ -209,7 +198,11 @@ struct RepoTweakDetailView: View {
                     if let note = store.compatibilityNote(tweak) {
                         LabeledContent("Compatibility", value: note)
                     }
-                    LabeledContent("State", value: L(running ? "Running" : (installed ? "Installed" : "Not installed")))
+                    if let unsupported = tweak.unsupportedMessage, !unsupported.isEmpty {
+                        Text(unsupported)
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                    }
                     if let message = store.statusMessage, !message.isEmpty, status == nil {
                         Text(L(message))
                             .font(.caption)
@@ -250,60 +243,50 @@ struct RepoTweakDetailView: View {
                 }
 
                 Section {
+                    Toggle(isOn: Binding(
+                        get: { installed },
+                        set: { on in setEnabled(on, tweak: tweak) }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Enabled")
+                            Text(L(running ? "Running" : (installed ? (mgr.rcready ? "Enabled" : "Enabled · waiting for RemoteCall") : "Disabled")))
+                                .font(.caption)
+                                .foregroundColor(running ? .green : .secondary)
+                        }
+                    }
+                    .disabled(working || (!installed && (!mgr.rcready || !mgr.dsready || !store.sourcesEnabled || tweak.unsupportedMessage != nil)))
+                    if working {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("Applying…").font(.caption).foregroundColor(.secondary)
+                        }
+                    }
+                    if installed && update {
+                        Text("Update available — restart or toggle off/on to apply.")
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                    }
                     if installed {
                         Button {
+                            guard !working else { return }
+                            guard mgr.dsready, mgr.rcready, !mgr.appInBackground else {
+                                status = "RemoteCall is not ready. Initialize it first."
+                                return
+                            }
                             working = true
                             store.setValues(values, url: url, tweakID: tweakID)
                             store.installTweak(url: url, tweak: tweak) { ok in
                                 working = false
-                                status = ok ? (update ? "Updated and restarted." : "Restarted.") : "Failed to run. Check the log."
+                                status = ok ? (update ? "Updated and restarted." : "Restarted.") : "Failed to restart. Check the log."
                             }
                         } label: {
-                            HStack {
-                                Text(update ? "Update" : "Restart")
-                                Spacer()
-                                if working { ProgressView() }
-                            }
+                            Label(update ? "Update & Restart" : "Restart", systemImage: "arrow.clockwise")
                         }
-                        .disabled(working || !store.sourcesEnabled)
+                        .disabled(working || !mgr.rcready || !store.sourcesEnabled || tweak.unsupportedMessage != nil)
 
-                        Button(role: .destructive) {
-                            working = true
-                            store.uninstallTweak(url: url, tweakID: tweakID) {
-                                working = false
-                                status = "Uninstalled and stopped."
-                            }
-                        } label: {
-                            Text("Uninstall")
-                        }
-                        .disabled(working)
-
-                        Button {
-                            store.stopTweak(url: url, tweakID: tweakID)
-                            status = "Stopped."
-                        } label: {
-                            Label("Stop", systemImage: "stop.fill")
-                        }
-                        .disabled(!running)
-                    } else {
-                        Button {
-                            working = true
-                            store.setValues(values, url: url, tweakID: tweakID)
-                            store.installTweak(url: url, tweak: tweak) { ok in
-                                working = false
-                                status = ok ? "Installed and started." : "Install failed. Check the log."
-                            }
-                        } label: {
-                            HStack {
-                                Text("Install")
-                                Spacer()
-                                if working { ProgressView() }
-                            }
-                        }
-                        .disabled(working || !store.sourcesEnabled || !mgr.rcready)
                     }
                 } header: {
-                    HeaderLabel(text: "Actions", icon: "play.fill")
+                    HeaderLabel(text: "Tweak", icon: "switch.2")
                 } footer: {
                     if !mgr.rcready {
                         Text("JavaScript tweaks need an open SpringBoard RemoteCall session.")
@@ -325,9 +308,31 @@ struct RepoTweakDetailView: View {
         }
     }
 
+    private func setEnabled(_ on: Bool, tweak: RepoTweakEntry) {
+        guard !working else { return }
+        if on {
+            guard mgr.dsready, mgr.rcready, !mgr.appInBackground else {
+                status = "RemoteCall is not ready. Initialize it first."
+                return
+            }
+            working = true
+            store.setValues(values, url: url, tweakID: tweakID)
+            store.installTweak(url: url, tweak: tweak) { ok in
+                working = false
+                status = ok ? "Enabled and running." : "Failed to run. Check the log."
+            }
+        } else {
+            working = true
+            store.uninstallTweak(url: url, tweakID: tweakID) {
+                working = false
+                status = "Disabled."
+            }
+        }
+    }
+
     private func loadParams() {
-        guard let script = store.cachedScript(url: url, tweakID: tweakID) else { return }
-        let parsed = JSTweakParams.parse(script)
+        let parsed = store.params(url: url, tweakID: tweakID)
+        guard !parsed.isEmpty || store.cachedScript(url: url, tweakID: tweakID) != nil else { return }
         params = parsed
         let existing = store.values(url: url, tweakID: tweakID)
         values = JSTweakParams.defaultValues(for: parsed, existing: existing)

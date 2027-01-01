@@ -660,8 +660,9 @@ static uint64_t lv_bind_block(LVBuild *b, uint64_t unbound, uint64_t animationFo
 static bool lv_invoke_main(uint64_t inv)
 {
     if (!r_is_objc_ptr(inv)) return false;
-    lv_send(inv, "performSelectorOnMainThread:withObject:waitUntilDone:", r_sel("invoke"), 0, 1, 0);
-    return r_last_call_ok();
+    // Use lara's dispatch_sync_f main-queue invocation path; never
+    // performSelectorOnMainThread (Foundation NSThread/CFRunLoop deadlock).
+    return ch_r_invoke_on_main_wait(inv);
 }
 
 #pragma mark - Expressions

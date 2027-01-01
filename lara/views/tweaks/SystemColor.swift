@@ -450,6 +450,19 @@ struct SystemColor: View {
             }
         }
         TweakProfileStore.shared.update { $0.systemColorOverrides = overrides }
+        // The patched .car files are already on disk for every app, but apps
+        // cache their compiled asset catalogs in memory. Ask SpringBoard to
+        // close running user apps so they pick up the new colors immediately.
+        if mgr.rcready, let proc = cyProcPtr(mgr) {
+            DispatchQueue.global(qos: .userInitiated).async {
+                var killed: Int32 = 0
+                let ok = cy_killallapps_apply(proc, &killed)
+                DispatchQueue.main.async {
+                    status += ok ? "\nClosed \(killed) app(s) to refresh colors."
+                                 : "\nApplied; close apps manually to refresh colors."
+                }
+            }
+        }
     }
 
     func importtheme(_ url: URL) {

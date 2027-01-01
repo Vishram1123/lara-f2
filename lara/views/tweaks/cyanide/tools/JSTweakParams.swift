@@ -14,6 +14,8 @@ nonisolated enum JSTweakParamType: String {
     case color = "color"
     case slider = "slider"
     case number = "number"
+    case choice = "choice"
+    case note = "note"
 }
 
 nonisolated struct JSTweakParam: Identifiable, Hashable {
@@ -23,6 +25,7 @@ nonisolated struct JSTweakParam: Identifiable, Hashable {
     let label: String
     let defaultValue: String
     let range: String
+    var options: [String] = []
 
     var rangeMin: Double? {
         guard !range.isEmpty else { return nil }
@@ -78,6 +81,86 @@ nonisolated enum JSTweakParams {
         return v == "true" || v == "1" || v == "yes" || v == "on"
     }
 
+
+    // MARK: - jinsb package.json prefs <-> JSTweakParam
+
+    static func fromJinsbPrefs(_ raw: Any?) -> [JSTweakParam] {
+        guard let rows = raw as? [[String: Any]] else { return [] }
+        var out: [JSTweakParam] = []
+        for (idx, r) in rows.enumerated() {
+            let kind = (r["kind"] as? String ?? "").lowercased()
+            let title = (r["title"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let key = (r["key"] as? String) ?? ""
+            let def = r["default"]
+            switch kind {
+            case "switch":
+                if key.isEmpty { continue }
+                let b = (def as? Bool) ?? ((def as? NSNumber)?.boolValue ?? false)
+                out.append(JSTweakParam(type: .toggle, name: key, label: title ?? key,
+                                        defaultValue: b ? "true" : "false", range: "", options: []))
+            case "slider":
+                if key.isEmpty { continue }
+                let lo = (r["min"] as? NSNumber)?.doubleValue ?? 0
+                let hi = (r["max"] as? NSNumber)?.doubleValue ?? 1
+                guard hi > lo else { continue }
+                let dv = (def as? NSNumber)?.doubleValue ?? lo
+                let clamped = min(hi, max(lo, dv))
+                out.append(JSTweakParam(type: .slider, name: key, label: title ?? key,
+                                        defaultValue: String(format: "%.12g", clamped),
+                                        range: "\(lo)-\(hi)", options: []))
+            case "text":
+                if key.isEmpty { continue }
+                let dv = (def as? String) ?? ((def as? NSNumber)?.stringValue ?? "")
+                out.append(JSTweakParam(type: .text, name: key, label: title ?? key,
+                                        defaultValue: dv, range: "", options: []))
+            case "choice":
+                if key.isEmpty { continue }
+                let opts = (r["options"] as? [Any])?.compactMap { $0 as? String } ?? []
+                guard !opts.isEmpty else { continue }
+                let dv = (def as? String).flatMap { opts.contains($0) ? $0 : nil } ?? opts[0]
+                out.append(JSTweakParam(type: .choice, name: key, label: title ?? key,
+                                        defaultValue: dv, range: "", options: opts))
+            case "note":
+                out.append(JSTweakParam(type: .note, name: "__note_\(idx)", label: title ?? "",
+                                        defaultValue: "", range: "", options: []))
+            default:
+                continue
+            }
+        }
+        return out
+    }
+
+    static func serialize(_ params: [JSTweakParam]) -> [[String: Any]] {
+        var out: [[String: Any]] = []
+        for p in params {
+            var d: [String: Any] = [
+                "type": p.type.rawValue,
+                "name": p.name,
+                "label": p.label,
+                "default": p.defaultValue,
+                "range": p.range
+            ]
+            if !p.options.isEmpty { d["options"] = p.options }
+            out.append(d)
+        }
+        return out
+    }
+
+    static func deserialize(_ raw: Any?) -> [JSTweakParam] {
+        guard let rows = raw as? [[String: Any]] else { return [] }
+        var out: [JSTweakParam] = []
+        for d in rows {
+            guard let type = JSTweakParamType(rawValue: d["type"] as? String ?? ""),
+                  let name = d["name"] as? String else { continue }
+            out.append(JSTweakParam(type: type, name: name,
+                                    label: d["label"] as? String ?? name,
+                                    defaultValue: d["default"] as? String ?? "",
+                                    range: d["range"] as? String ?? "",
+                                    options: d["options"] as? [String] ?? []))
+        }
+        return out
+    }
+
     static func parse(_ script: String) -> [JSTweakParam] {
         var out: [JSTweakParam] = []
         var seen = Set<String>()
@@ -95,7 +178,7 @@ nonisolated enum JSTweakParams {
             let range = parts.count > 4 ? parts[4].trimmingCharacters(in: .whitespaces) : ""
             seen.insert(name)
             out.append(JSTweakParam(type: type, name: name, label: label.isEmpty ? name : label,
-                                    defaultValue: defaultValue, range: range))
+                                    defaultValue: defaultValue, range: range, options: []))
         }
         return out
     }
@@ -121,10 +204,12 @@ nonisolated enum JSTweakParams {
             switch p.type {
             case .toggle:
                 final += "var \(p.name) = \(boolValue(current) ? "true" : "false");\n"
-            case .text, .color:
+            case .text, .color, .choice:
                 final += "var \(p.name) = \(jsStringLiteral(current));\n"
             case .slider, .number:
                 final += "var \(p.name) = \(jsNumberLiteral(current));\n"
+            case .note:
+                break
             }
         }
         final += "// --------------------------------------\n\n"

@@ -16,15 +16,42 @@ struct RepoTweakEntry: Identifiable, Hashable {
     let name: String
     let description: String
     let version: String
-    let scriptURL: String
+    var scriptURL: String
     let symbol: String?
     let author: String?
     let minIOS: String?
     let maxIOS: String?
     let compatibilityNote: String?
     let unsupportedMessage: String?
+    // jinsb compatibility: prefs come from package.json and scripts may be
+    // inline (index) or packaged in a relative JSON file.
+    var prefs: [JSTweakParam]
+    var inlineScript: String?
+    var jinsbPackage: Bool
 
     var displaySymbol: String { (symbol?.isEmpty == false) ? symbol! : "shippingbox.and.arrow.down.fill" }
+
+    init(id: String, name: String, description: String, version: String,
+         scriptURL: String, symbol: String?, author: String?,
+         minIOS: String?, maxIOS: String?, compatibilityNote: String?,
+         unsupportedMessage: String?,
+         prefs: [JSTweakParam] = [], inlineScript: String? = nil,
+         jinsbPackage: Bool = false) {
+        self.id = id
+        self.name = name
+        self.description = description
+        self.version = version
+        self.scriptURL = scriptURL
+        self.symbol = symbol
+        self.author = author
+        self.minIOS = minIOS
+        self.maxIOS = maxIOS
+        self.compatibilityNote = compatibilityNote
+        self.unsupportedMessage = unsupportedMessage
+        self.prefs = prefs
+        self.inlineScript = inlineScript
+        self.jinsbPackage = jinsbPackage
+    }
 }
 
 struct RepoSource: Identifiable, Hashable {
@@ -38,11 +65,12 @@ struct RepoSource: Identifiable, Hashable {
 final class RepoTweaksStore: ObservableObject {
     static let shared = RepoTweaksStore()
 
-    static let defaultRepoURL = "https://raw.githubusercontent.com/MinePlayer16/MinePlayer16.github.io/refs/heads/main/repotweaks.json"
+    static let defaultRepoURL = "https://raw.githubusercontent.com/34306/jinsb/main/jinsb/default_source.json"
+    static let legacyDefaultRepoURL = "https://raw.githubusercontent.com/MinePlayer16/MinePlayer16.github.io/refs/heads/main/repotweaks.json"
     static let sourcesEnabledKey = "RepoSourcesEnabled"
     static let defaultRepoRemovedKey = "RepoTweaksDefaultRepoRemovedURL"
     static let defaultSeedVersionKey = "RepoTweaksDefaultReposSeedVersion"
-    static let defaultSeedVersion = "7"
+    static let defaultSeedVersion = "8"
 
     static let urlsKey = "RepoTweaksURLs"
     static let cachesKey = "RepoTweaksCaches"
@@ -146,7 +174,10 @@ final class RepoTweaksStore: ObservableObject {
                 minIOS: t["minIOS"] as? String,
                 maxIOS: t["maxIOS"] as? String,
                 compatibilityNote: t["compatibilityNote"] as? String,
-                unsupportedMessage: t["unsupportedMessage"] as? String
+                unsupportedMessage: t["unsupportedMessage"] as? String,
+                prefs: JSTweakParams.deserialize(t["prefs"]),
+                inlineScript: t["inlineScript"] as? String,
+                jinsbPackage: (t["jinsbPackage"] as? Bool) ?? false
             ))
         }
         return RepoSource(url: url, repoName: repoName, author: author, tweaks: tweaks)
@@ -172,6 +203,9 @@ final class RepoTweaksStore: ObservableObject {
                 if let v = t.maxIOS { dict["maxIOS"] = v }
                 if let v = t.compatibilityNote { dict["compatibilityNote"] = v }
                 if let v = t.unsupportedMessage { dict["unsupportedMessage"] = v }
+                if !t.prefs.isEmpty { dict["prefs"] = JSTweakParams.serialize(t.prefs) }
+                if let v = t.inlineScript { dict["inlineScript"] = v }
+                if t.jinsbPackage { dict["jinsbPackage"] = true }
                 tweaks.append(dict)
             }
             caches[source.url] = ["repoName": source.repoName, "author": source.author, "tweaks": tweaks]
@@ -187,11 +221,18 @@ final class RepoTweaksStore: ObservableObject {
     func seedDefaultRepos() {
         let d = UserDefaults.standard
         var changed = false
+        // Remove the old MinePlayer16 default source: its tweaks target old
+        // iOS versions and are unsupported on iOS 27.
+        if let idx = sources.firstIndex(where: { $0.url == Self.legacyDefaultRepoURL }) {
+            sources.remove(at: idx)
+            d.removeObject(forKey: Self.defaultRepoRemovedKey)
+            changed = true
+        }
         let removedByUser = d.string(forKey: Self.defaultRepoRemovedKey) == Self.defaultRepoURL
         if !removedByUser && !sources.contains(where: { $0.url == Self.defaultRepoURL }) {
             sources.append(RepoSource(url: Self.defaultRepoURL,
-                                      repoName: "MinePlayer16's Repository",
-                                      author: "MinePlayer16/Iggy05",
+                                      repoName: "jinsb",
+                                      author: "34306",
                                       tweaks: []))
             changed = true
         }
@@ -252,24 +293,71 @@ final class RepoTweaksStore: ObservableObject {
                 self.finishOnMain(completion, false, "Repository JSON is invalid.")
                 return
             }
-            // Download every listed script off-main before publishing the feed.
+            // Download every listed script concurrently (old sources with many
+            // dead links used to take 20s+ per tweak, serially). Inline jinsb
+            // scripts and unsupported tweaks are handled without network.
             var downloaded: [String: String] = [:]
             var budget = Self.maxRepoScriptBytes
             var allScriptsOK = true
-            for tweak in sanitized.tweaks {
-                guard budget > 0 else {
-                    allScriptsOK = false
-                    continue
-                }
-                let limit = min(Self.maxScriptBytes, budget)
-                let result = Self.downloadScriptSync(url: url, tweakID: tweak.id,
-                                                     scriptURL: tweak.scriptURL,
-                                                     maxBytes: limit, timeout: 20)
-                if result.ok, let script = result.script {
-                    downloaded[tweak.id] = script
-                    budget -= script.utf8.count
-                } else {
-                    allScriptsOK = false
+            var finalTweaks = sanitized.tweaks
+            let tweakList = sanitized.tweaks
+            let mergeLock = NSLock()
+            let count = tweakList.count
+            if count > 0 {
+                DispatchQueue.concurrentPerform(iterations: count) { idx in
+                    var tweak = tweakList[idx]
+                    var scriptOut: String? = nil
+                    var ok = true
+                    var bytes = 0
+                    if tweak.unsupportedMessage != nil {
+                        // Unsupported on this device/iOS: do not waste time
+                        // downloading a script that cannot be installed.
+                    } else if let inline = tweak.inlineScript, !inline.isEmpty {
+                        if inline.utf8.count <= Self.maxScriptBytes {
+                            scriptOut = inline
+                            bytes = inline.utf8.count
+                        } else {
+                            ok = false
+                        }
+                    } else {
+                        let resolvedURL = Self.resolveJinsbScriptURL(sourceURL: url, relativePath: tweak.scriptURL)
+                        let result = Self.downloadScriptSync(url: url, tweakID: tweak.id,
+                                                             scriptURL: resolvedURL,
+                                                             maxBytes: Self.maxScriptBytes, timeout: 8)
+                        if result.ok, let text = result.script {
+                            if tweak.jinsbPackage {
+                                if let parsed = Self.parseJinsbPackage(text) {
+                                    tweak.scriptURL = resolvedURL
+                                    tweak.inlineScript = nil
+                                    if !parsed.prefs.isEmpty { tweak.prefs = parsed.prefs }
+                                    scriptOut = parsed.script
+                                    bytes = parsed.script.utf8.count
+                                } else {
+                                    ok = false
+                                }
+                            } else {
+                                tweak.scriptURL = resolvedURL
+                                tweak.inlineScript = nil
+                                scriptOut = text
+                                bytes = text.utf8.count
+                            }
+                        } else {
+                            ok = false
+                        }
+                    }
+                    mergeLock.lock()
+                    if ok && bytes > 0 && budget > 0 && bytes <= budget {
+                        downloaded[tweak.id] = scriptOut
+                        budget -= bytes
+                        finalTweaks[idx] = tweak
+                    } else if ok && bytes == 0 {
+                        finalTweaks[idx] = tweak
+                    } else if !ok {
+                        allScriptsOK = false
+                    } else {
+                        allScriptsOK = false
+                    }
+                    mergeLock.unlock()
                 }
             }
             DispatchQueue.main.async {
@@ -285,12 +373,12 @@ final class RepoTweaksStore: ObservableObject {
                 let now = Date().timeIntervalSince1970
                 if let old = self.sources.first(where: { $0.url == url }) {
                     // Detect removed tweaks and clean their per-tweak state.
-                    let newIDs = Set(sanitized.tweaks.map(\.id))
+                    let newIDs = Set(finalTweaks.map(\.id))
                     for oldTweak in old.tweaks where !newIDs.contains(oldTweak.id) {
                         self.forgetTweakState(url: url, tweakID: oldTweak.id)
                     }
                 }
-                for tweak in sanitized.tweaks {
+                for tweak in finalTweaks {
                     let key = Self.storageKey(url: url, tweakID: tweak.id)
                     let seenKey = "RepoTweakSeen_" + key
                     let oldVersion = d.string(forKey: Self.installedVersionKey(url: url, tweakID: tweak.id))
@@ -309,7 +397,7 @@ final class RepoTweaksStore: ObservableObject {
                     }
                 }
                 let newSource = RepoSource(url: url, repoName: sanitized.repoName,
-                                           author: sanitized.author, tweaks: sanitized.tweaks)
+                                           author: sanitized.author, tweaks: finalTweaks)
                 if let idx = self.sources.firstIndex(where: { $0.url == url }) {
                     self.sources[idx] = newSource
                 } else {
@@ -382,6 +470,7 @@ final class RepoTweaksStore: ObservableObject {
         }
         persist()
         cyLog("RepoTweaks removed source \(url)")
+        TweakProfileStore.shared.notifyExternalDefaultsChanged()
     }
 
     private func forgetTweakState(url: String, tweakID: String) {
@@ -406,8 +495,17 @@ final class RepoTweaksStore: ObservableObject {
     }
 
     static func sanitizedRepo(_ raw: Any) -> RepoSource? {
-        guard let dict = raw as? [String: Any],
-              let rawTweaks = dict["tweaks"] as? [Any] else { return nil }
+        guard let dict = raw as? [String: Any] else { return nil }
+        // jinsb compiled source format (repo.json): { name, packages: [...] }
+        if dict["repoName"] == nil, dict["name"] is String, dict["packages"] is [Any] {
+            return sanitizedJinsbIndex(dict)
+        }
+        // Prefix-compatible jinsb directory shape: { name, tweaks: [...] }
+        if dict["repoName"] == nil, let name = dict["name"] as? String, !name.isEmpty,
+           dict["tweaks"] is [Any] {
+            return sanitizedJinsbTweaks(dict)
+        }
+        guard let rawTweaks = dict["tweaks"] as? [Any] else { return nil }
         var tweaks: [RepoTweakEntry] = []
         var seen = Set<String>()
         for entry in rawTweaks {
@@ -424,7 +522,13 @@ final class RepoTweaksStore: ObservableObject {
             let minIOS = stringOrEmpty(t["minIOS"])
             let maxIOS = stringOrEmpty(t["maxIOS"])
             let note = stringOrEmpty(t["compatibilityNote"])
-            let unsupported = stringOrEmpty(t["unsupportedMessage"])
+            var unsupported = stringOrEmpty(t["unsupportedMessage"])
+            if !minIOS.isEmpty && Self.compareIOSVersion(currentIOSVersion(), minIOS) == .orderedAscending {
+                unsupported = "Requires iOS \(minIOS)+."
+            }
+            if !maxIOS.isEmpty && Self.compareIOSVersion(currentIOSVersion(), maxIOS) == .orderedDescending {
+                unsupported = "Only for iOS \(maxIOS) and below."
+            }
             tweaks.append(RepoTweakEntry(
                 id: id,
                 name: name,
@@ -445,6 +549,164 @@ final class RepoTweaksStore: ObservableObject {
                           author: stringOrEmpty(dict["author"]), tweaks: tweaks)
     }
 
+    private static func currentIOSVersion() -> String {
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        return "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)"
+    }
+
+    private static func compareIOSVersion(_ a: String, _ b: String) -> ComparisonResult {
+        let pa = a.split(separator: ".").map { Int($0) ?? 0 }
+        let pb = b.split(separator: ".").map { Int($0) ?? 0 }
+        let n = max(pa.count, pb.count)
+        for i in 0..<n {
+            let x = i < pa.count ? pa[i] : 0
+            let y = i < pb.count ? pb[i] : 0
+            if x < y { return .orderedAscending }
+            if x > y { return .orderedDescending }
+        }
+        return .orderedSame
+    }
+
+    private static func jinsbOnlyNote(_ only: String, unsupported: inout String?) -> String? {
+        if only.isEmpty { return nil }
+        var modelBuf = [CChar](repeating: 0, count: 256)
+        var size = modelBuf.count
+        sysctlbyname("hw.machine", &modelBuf, &size, nil, 0)
+        let model = String(cString: modelBuf)
+        let isDuo = model == "iPhone19,4"
+        if only == "duo" && !isDuo {
+            unsupported = "This tweak is made for iPhone Duo only."
+        } else if only == "bar" && isDuo {
+            unsupported = "This tweak is not made for iPhone Duo."
+        }
+        return "Device: \(only)"
+    }
+
+    private static func jinsbPrefsDescription(_ prefs: [JSTweakParam]) -> String {
+        let usable = prefs.filter { $0.type != .note }
+        return usable.isEmpty ? "" : "\(usable.count) setting(s)"
+    }
+
+    static func sanitizedJinsbIndex(_ dict: [String: Any]) -> RepoSource? {
+        let repoName = stringOrEmpty(dict["name"])
+        let author = stringOrEmpty(dict["author"])
+        guard let rawPackages = dict["packages"] as? [Any] else { return nil }
+        var tweaks: [RepoTweakEntry] = []
+        var seen = Set<String>()
+        for entry in rawPackages {
+            if tweaks.count >= maxTweaksPerRepo { break }
+            guard let t = entry as? [String: Any] else { continue }
+            let id = stringOrEmpty(t["id"])
+            let name = stringOrEmpty(t["name"])
+            guard !id.isEmpty, !name.isEmpty, !seen.contains(id) else { continue }
+            let prefs = JSTweakParams.fromJinsbPrefs(t["prefs"])
+            let inline = stringOrEmpty(t["script"])
+            let file = stringOrEmpty(t["file"])
+            let explicitURL = stringOrEmpty(t["scriptURL"])
+            var scriptURL = ""
+            var inlineScript: String? = nil
+            var jinsbPackage = false
+            if !inline.isEmpty {
+                scriptURL = "inline://\(id)"
+                inlineScript = inline
+            } else if !file.isEmpty {
+                scriptURL = file
+                jinsbPackage = true
+            } else if !explicitURL.isEmpty {
+                scriptURL = explicitURL
+            } else {
+                continue
+            }
+            seen.insert(id)
+            let only = stringOrEmpty(t["only"])
+            let descRaw = stringOrEmpty(t["description"])
+            let desc = descRaw.isEmpty ? jinsbPrefsDescription(prefs) : descRaw
+            let icon = stringOrEmpty(t["symbol"])
+            var unsupported: String? = nil
+            let onlyNote = Self.jinsbOnlyNote(only, unsupported: &unsupported)
+            tweaks.append(RepoTweakEntry(
+                id: id,
+                name: name,
+                description: desc,
+                version: stringOrEmpty(t["version"]),
+                scriptURL: scriptURL,
+                symbol: icon.isEmpty ? nil : icon,
+                author: stringOrEmpty(t["author"]).isEmpty ? author : stringOrEmpty(t["author"]),
+                minIOS: nil,
+                maxIOS: nil,
+                compatibilityNote: onlyNote,
+                unsupportedMessage: unsupported,
+                prefs: prefs,
+                inlineScript: inlineScript,
+                jinsbPackage: jinsbPackage
+            ))
+        }
+        guard !tweaks.isEmpty else { return nil }
+        return RepoSource(url: "", repoName: repoName.isEmpty ? "jinsb Source" : repoName,
+                          author: author, tweaks: tweaks)
+    }
+
+    // PR #10 compatibility: a jinsb-like source that lists tweaks inline with
+    // relative paths (tweaks/<id>/tweak.js). Real jinsb uses repo.json with
+    // packages/*.json; this fallback supports simple hosted sources too.
+    static func sanitizedJinsbTweaks(_ dict: [String: Any]) -> RepoSource? {
+        let repoName = stringOrEmpty(dict["name"])
+        let author = stringOrEmpty(dict["author"])
+        guard let rawTweaks = dict["tweaks"] as? [Any] else { return nil }
+        var tweaks: [RepoTweakEntry] = []
+        var seen = Set<String>()
+        for entry in rawTweaks {
+            if tweaks.count >= maxTweaksPerRepo { break }
+            guard let t = entry as? [String: Any] else { continue }
+            let id = stringOrEmpty(t["id"])
+            let name = stringOrEmpty(t["name"])
+            guard !id.isEmpty, !name.isEmpty, !seen.contains(id) else { continue }
+            seen.insert(id)
+            var scriptURL = stringOrEmpty(t["scriptURL"])
+            if scriptURL.isEmpty { scriptURL = "tweaks/\(id)/tweak.js" }
+            let prefs = JSTweakParams.fromJinsbPrefs(t["prefs"])
+            let icon = stringOrEmpty(t["icon"])
+            let descRaw = stringOrEmpty(t["description"])
+            let desc = descRaw.isEmpty ? jinsbPrefsDescription(prefs) : descRaw
+            let only = stringOrEmpty(t["only"])
+            var unsupported: String? = nil
+            let onlyNote = Self.jinsbOnlyNote(only, unsupported: &unsupported)
+            tweaks.append(RepoTweakEntry(
+                id: id,
+                name: name,
+                description: desc,
+                version: stringOrEmpty(t["version"]),
+                scriptURL: scriptURL,
+                symbol: icon.isEmpty ? nil : icon,
+                author: stringOrEmpty(t["author"]).isEmpty ? author : stringOrEmpty(t["author"]),
+                minIOS: nil,
+                maxIOS: nil,
+                compatibilityNote: onlyNote,
+                unsupportedMessage: unsupported,
+                prefs: prefs,
+                inlineScript: nil,
+                jinsbPackage: false
+            ))
+        }
+        guard !tweaks.isEmpty else { return nil }
+        return RepoSource(url: "", repoName: repoName.isEmpty ? "jinsb Source" : repoName,
+                          author: author, tweaks: tweaks)
+    }
+
+    static func parseJinsbPackage(_ text: String) -> (script: String, prefs: [JSTweakParam])? {
+        guard let data = text.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let script = dict["script"] as? String, !script.isEmpty else { return nil }
+        return (script, JSTweakParams.fromJinsbPrefs(dict["prefs"]))
+    }
+
+    static func resolveJinsbScriptURL(sourceURL: String, relativePath: String) -> String {
+        if relativePath.contains("://") { return relativePath }
+        guard let baseURL = URL(string: sourceURL) else { return relativePath }
+        let dir = baseURL.deletingLastPathComponent()
+        return dir.appendingPathComponent(relativePath).absoluteString
+    }
+
     // MARK: - Networking helpers
 
     private static func makeRequest(url: String, timeout: TimeInterval) -> URLRequest? {
@@ -461,10 +723,16 @@ final class RepoTweaksStore: ObservableObject {
         var req = URLRequest(url: u, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.setValue("application/javascript, text/plain, */*", forHTTPHeaderField: "Accept")
         req.setValue("lara-f2", forHTTPHeaderField: "User-Agent")
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = timeout
+        cfg.timeoutIntervalForResource = timeout
+        cfg.waitsForConnectivity = false
+        cfg.httpMaximumConnectionsPerHost = 8
+        let session = URLSession(configuration: cfg)
         let sem = DispatchSemaphore(value: 0)
         var ok = false
         var script: String?
-        let task = URLSession.shared.dataTask(with: req) { data, response, error in
+        let task = session.dataTask(with: req) { data, response, error in
             defer { sem.signal() }
             if error != nil { return }
             if let http = response as? HTTPURLResponse {
@@ -478,7 +746,8 @@ final class RepoTweaksStore: ObservableObject {
             script = text
         }
         task.resume()
-        _ = sem.wait(timeout: .now() + timeout + 5)
+        _ = sem.wait(timeout: .now() + timeout + 2)
+        session.finishTasksAndInvalidate()
         return (ok, script)
     }
 
@@ -533,9 +802,14 @@ final class RepoTweaksStore: ObservableObject {
 
     func setValues(_ values: [String: String], url: String, tweakID: String) {
         UserDefaults.standard.set(values, forKey: Self.valuesKey(url: url, tweakID: tweakID))
+        let key = Self.storageKey(url: url, tweakID: tweakID)
+        if let engine = engines[key] { engine.updateValues(values) }
     }
 
     func params(url: String, tweakID: String) -> [JSTweakParam] {
+        if let (_, tweak) = tweak(url: url, tweakID: tweakID), !tweak.prefs.isEmpty {
+            return tweak.prefs
+        }
         guard let script = cachedScript(url: url, tweakID: tweakID) else { return [] }
         return JSTweakParams.parse(script)
     }
@@ -604,6 +878,21 @@ final class RepoTweaksStore: ObservableObject {
 
     // MARK: - Install / run / stop
 
+    private var remoteReady: Bool {
+        let mgr = laramgr.shared
+        return mgr.dsready && mgr.rcready && mgr.sbProc != nil
+            && !mgr.appInBackground && !mgr.lifecycleTeardownInFlight
+            && !mgr.backgroundSuspendInFlight && !mgr.sceneTransitioning
+    }
+
+    private static func paramsForEngine(url: String, tweak: RepoTweakEntry) -> [JSTweakParam] {
+        if !tweak.prefs.isEmpty { return tweak.prefs }
+        if let script = RepoTweaksStore.shared.cachedScript(url: url, tweakID: tweak.id) {
+            return JSTweakParams.parse(script)
+        }
+        return []
+    }
+
     private func startEngine(url: String, tweak: RepoTweakEntry, script: String, values: [String: String]) {
         let key = Self.storageKey(url: url, tweakID: tweak.id)
         let work = {
@@ -612,7 +901,8 @@ final class RepoTweaksStore: ObservableObject {
             let engine = self.engines[key] ?? JSTweakEngine(label: "repo.\(key.prefix(12))")
             self.engines[key] = engine
             self.runningKeys.insert(key)
-            engine.run(script: compiled.code, name: tweak.name, values: compiled.values) { [weak self] ok in
+            let paramTypes = Dictionary(uniqueKeysWithValues: Self.paramsForEngine(url: url, tweak: tweak).map { ($0.name, $0.type.rawValue) })
+            engine.run(script: compiled.code, name: tweak.name, values: compiled.values, prefTypes: paramTypes) { [weak self] ok in
                 if !ok || !engine.hasActiveTimers {
                     self?.runningKeys.remove(key)
                     self?.revision &+= 1
@@ -627,16 +917,37 @@ final class RepoTweaksStore: ObservableObject {
             cyLog("Repo sources are turned off.")
             return false
         }
+        guard remoteReady else {
+            cyLog("RepoTweaks: RemoteCall is not ready; not installing \(tweak.name)")
+            return false
+        }
+        if let unsupported = tweak.unsupportedMessage, !unsupported.isEmpty {
+            cyLog("RepoTweaks: refusing \(tweak.name): \(unsupported)")
+            return false
+        }
         let d = UserDefaults.standard
         let scriptKey = Self.scriptKey(url: url, tweakID: tweak.id)
         let srcKey = Self.scriptSourceKey(url: url, tweakID: tweak.id)
         var script = d.string(forKey: scriptKey)
         let current = cachedScriptIsCurrent(url: url, tweakID: tweak.id)
         if !current || script == nil {
-            let result = Self.downloadScriptSync(url: url, tweakID: tweak.id,
-                                                 scriptURL: tweak.scriptURL,
-                                                 maxBytes: Self.maxScriptBytes, timeout: 20)
-            guard result.ok, let downloaded = result.script else {
+            var downloaded: String? = nil
+            if let inline = tweak.inlineScript, !inline.isEmpty {
+                downloaded = inline
+            } else {
+                let resolvedURL = Self.resolveJinsbScriptURL(sourceURL: url, relativePath: tweak.scriptURL)
+                let result = Self.downloadScriptSync(url: url, tweakID: tweak.id,
+                                                     scriptURL: resolvedURL,
+                                                     maxBytes: Self.maxScriptBytes, timeout: 20)
+                if result.ok, let text = result.script {
+                    if tweak.jinsbPackage {
+                        downloaded = Self.parseJinsbPackage(text)?.script
+                    } else {
+                        downloaded = text
+                    }
+                }
+            }
+            guard let downloaded else {
                 cyLog("RepoTweaks: failed to download script for \(tweak.name)")
                 return false
             }
@@ -649,7 +960,7 @@ final class RepoTweaksStore: ObservableObject {
             cyLog("RepoTweaks: \(tweak.name) needs a native bridge not present in lara")
             return false
         }
-        let params = JSTweakParams.parse(finalScript)
+        let params = tweak.prefs.isEmpty ? JSTweakParams.parse(finalScript) : tweak.prefs
         let resolvedValues = JSTweakParams.defaultValues(for: params, existing: values(url: url, tweakID: tweak.id))
         setValues(resolvedValues, url: url, tweakID: tweak.id)
         d.set(true, forKey: Self.enabledKey(url: url, tweakID: tweak.id))
@@ -659,6 +970,7 @@ final class RepoTweaksStore: ObservableObject {
         d.synchronize()
         startEngine(url: url, tweak: tweak, script: finalScript, values: resolvedValues)
         cyLog("RepoTweaks installed \(tweak.name) (\(tweak.version))")
+        TweakProfileStore.shared.notifyExternalDefaultsChanged()
         DispatchQueue.main.async { self.revision &+= 1 }
         return true
     }
@@ -682,6 +994,7 @@ final class RepoTweaksStore: ObservableObject {
             QuickLoaderStore.clear()
         }
         cyLog("RepoTweaks uninstalled \(tweakID)")
+        TweakProfileStore.shared.notifyExternalDefaultsChanged()
         DispatchQueue.main.async { self.revision &+= 1 }
     }
 
@@ -715,8 +1028,40 @@ final class RepoTweaksStore: ObservableObject {
         if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
     }
 
+    /// Stop and uninstall every RepoTweaks package while keeping sources and
+    /// cached scripts so the user can reinstall later.
+    func resetAllTweaks() {
+        let work = {
+            for (_, engine) in self.engines { engine.stop() }
+            self.engines.removeAll()
+            self.runningKeys.removeAll()
+            let d = UserDefaults.standard
+            let dict = d.dictionaryRepresentation()
+            for key in dict.keys {
+                if key.hasPrefix("RepoTweakEnabled_") ||
+                   key.hasPrefix("RepoTweakInstalledVersion_") ||
+                   key.hasPrefix("RepoTweakInstalledScriptHash_") {
+                    d.removeObject(forKey: key)
+                }
+            }
+            d.synchronize()
+            self.revision &+= 1
+            cyLog("RepoTweaks reset all installed tweaks")
+            TweakProfileStore.shared.notifyExternalDefaultsChanged()
+        }
+        if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
+    }
+
     func runEnabledTweaks() {
         stopAll()
+        guard sourcesEnabled else {
+            cyLog("RepoTweaks started 0 enabled tweak(s) (sources off)")
+            return
+        }
+        guard remoteReady else {
+            cyLog("RepoTweaks: RemoteCall is not ready; skipped enabled tweaks")
+            return
+        }
         var started = 0
         for source in sources {
             for tweak in source.tweaks {
@@ -728,7 +1073,7 @@ final class RepoTweaksStore: ObservableObject {
                     cyLog("RepoTweaks: skipping \(tweak.name) (script missing or out of date)")
                     continue
                 }
-                let params = JSTweakParams.parse(script)
+                let params = self.params(url: source.url, tweakID: tweak.id)
                 let vals = JSTweakParams.defaultValues(for: params, existing: values(url: source.url, tweakID: tweak.id))
                 startEngine(url: source.url, tweak: tweak, script: script, values: vals)
                 started += 1

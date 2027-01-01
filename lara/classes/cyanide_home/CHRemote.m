@@ -193,11 +193,22 @@ static uint64_t gRoundTripCount = 0;
 static uint64_t gMainCallCount = 0;
 static uint64_t gMainWaitUS = 0;
 
+// Execute an NSInvocation -invoke on SpringBoard's main queue via
+// dispatch_sync_f(dispatch_get_main_queue(), inv, (dispatch_function_t)invoke_IMP).
+// We deliberately do NOT use -[NSObject performSelectorOnMainThread:...] on
+// iOS 27: Foundation's -[NSThread _nq:] holds the main NSThread @synchronized
+// lock across CFRunLoopWakeUp, which lock-inverts against the main thread's
+// CFRunLoop lock inside __NSThreadPerformPerform and watchdog-kills SpringBoard
+// (stackshots 2026-12-31 03:05 / 03:40 / 03:54).
+static bool r_invoke_invocation_on_main_sync(uint64_t inv);
+
 // Sends a prepared invocation to SpringBoard's main thread and waits.
 static void r_invoke_on_main_wait(uint64_t inv, uint64_t performSel, uint64_t invokeSel)
 {
+    (void)performSel;
+    (void)invokeSel;
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-    r_msg(inv, performSel, invokeSel, 0, 1, 0);
+    r_invoke_invocation_on_main_sync(inv);
     uint64_t t1 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     __atomic_fetch_add(&gMainCallCount, 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&gMainWaitUS, (t1 - t0) / 1000, __ATOMIC_RELAXED);
@@ -912,13 +923,78 @@ static uint64_t gInvKeepGen = 0;
 static uint64_t gInvKeep[R_INV_KEEP_CAP];
 static int gInvKeepNext = 0;
 
-// Release on SpringBoard's main thread, async: a release can be the last one,
-// and a UIView (or an array of them) must not be deallocated on our worker.
+#define R_IMP_CACHE_CAP 64
+static uint64_t gImpCacheCls[R_IMP_CACHE_CAP];
+static uint64_t gImpCacheSel[R_IMP_CACHE_CAP];
+static uint64_t gImpCacheImp[R_IMP_CACHE_CAP];
+static int gImpCacheNext = 0;
+static pthread_mutex_t gImpCacheLock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint64_t r_imp_for_class_sel(uint64_t cls, uint64_t sel)
+{
+    if (!cls || !sel) return 0;
+    pthread_mutex_lock(&gImpCacheLock);
+    for (int i = 0; i < R_IMP_CACHE_CAP; i++) {
+        if (gImpCacheCls[i] == cls && gImpCacheSel[i] == sel) {
+            uint64_t hit = gImpCacheImp[i];
+            pthread_mutex_unlock(&gImpCacheLock);
+            return hit;
+        }
+    }
+    pthread_mutex_unlock(&gImpCacheLock);
+    uint64_t method = r_dlsym_call(R_TIMEOUT, "class_getInstanceMethod",
+                                   cls, sel, 0, 0, 0, 0, 0, 0);
+    if (!method) return 0;
+    uint64_t imp = r_dlsym_call(R_TIMEOUT, "method_getImplementation",
+                                method, 0, 0, 0, 0, 0, 0, 0);
+    if (!imp) return 0;
+    pthread_mutex_lock(&gImpCacheLock);
+    int slot = gImpCacheNext;
+    gImpCacheNext = (gImpCacheNext + 1) % R_IMP_CACHE_CAP;
+    gImpCacheCls[slot] = cls;
+    gImpCacheSel[slot] = sel;
+    gImpCacheImp[slot] = imp;
+    pthread_mutex_unlock(&gImpCacheLock);
+    return imp;
+}
+
+static bool r_invoke_invocation_on_main_sync(uint64_t inv)
+{
+    if (!r_is_objc_ptr(inv)) { t_r_last_ok = false; return false; }
+    // dispatch_get_main_queue() is a macro around &_dispatch_main_q; there is
+    // no dlsym-able dispatch_get_main_queue symbol. The queue address from
+    // lara's shared-cache libdispatch is the same virtual address in
+    // SpringBoard.
+    uint64_t mainQ = (uint64_t)dispatch_get_main_queue();
+    if (!mainQ) { t_r_last_ok = false; return false; }
+    uint64_t invCls = r_class("NSInvocation");
+    uint64_t invokeSel = r_sel("invoke");
+    uint64_t imp = r_imp_for_class_sel(invCls, invokeSel);
+    if (!imp) { t_r_last_ok = false; return false; }
+    r_dlsym_call(R_TIMEOUT, "dispatch_sync_f",
+                 mainQ, inv, imp, 0, 0, 0, 0, 0);
+    bool ok = r_last_call_ok();
+    t_r_last_ok = ok;
+    return ok;
+}
+
+// Release on SpringBoard's main thread synchronously: a release can be the
+// last one, and a UIView (or an array of them) must not be deallocated on our
+// worker. Uses dispatch_sync_f with the class's -release IMP instead of
+// performSelectorOnMainThread (see the deadlock note above).
 static void r_release_on_main_async(uint64_t obj)
 {
-    if (!obj) return;
-    r_msg(obj, r_sel("performSelectorOnMainThread:withObject:waitUntilDone:"),
-          r_sel("release"), 0, 0, 0);
+    if (!r_is_objc_ptr(obj)) return;
+    uint64_t cls = r_dlsym_call(R_TIMEOUT, "object_getClass",
+                                obj, 0, 0, 0, 0, 0, 0, 0);
+    if (!cls) return;
+    uint64_t relSel = r_sel("release");
+    uint64_t relImp = r_imp_for_class_sel(cls, relSel);
+    if (!relImp) return;
+    uint64_t mainQ = (uint64_t)dispatch_get_main_queue();
+    if (!mainQ) return;
+    r_dlsym_call(R_TIMEOUT, "dispatch_sync_f",
+                 mainQ, obj, relImp, 0, 0, 0, 0, 0);
 }
 
 static void r_inv_keep(int pid, uint64_t gen, uint64_t obj)
@@ -1315,20 +1391,15 @@ static bool r_msg2_main_async_args(uint64_t obj, const char *selName,
         return false;
     }
 
-    r_msg(inv, performSel, invokeSel, 0, 0, 0);
-    bool ok = t_r_last_ok;
+    // Run -invoke on the main queue synchronously via dispatch_sync_f (never
+    // via performSelectorOnMainThread; see the deadlock note above).
+    (void)performSel;
+    (void)invokeSel;
+    bool ok = r_invoke_invocation_on_main_sync(inv);
     t_r_async_maybe_ran = !ok;
     if (!ok) ch_logf("[R_OBJC] async main-thread dispatch failed (completion unknown)\n");
-    // performSelectorOnMainThread: retains the receiver until it has run.
-    r_msg2(inv, "release", 0, 0, 0, 0);
-
-    // Fire-and-forget: the main thread may still be running this when we
-    // return, so the next remote interaction owes a settle. Record the debt
-    // for an UNKNOWN outcome too: a lost reply can mean the invocation is
-    // still queued on the main thread, and an unsettled dependent read or
-    // mutation would race it. A debt for a call that truly never ran only
-    // costs one settle delay — the safe side.
-    r_settle_owe();
+    // Main is done with the invocation; release it on the main thread.
+    r_release_on_main_async(inv);
     return ok;
 }
 
@@ -1522,16 +1593,10 @@ uint64_t r_perform_main(uint64_t obj, uint64_t sel, uint64_t object, bool wait)
         return r_msg_main(obj, sel, object, 0, 0, 0);
     }
 
-    uint64_t performSel = r_sel("performSelectorOnMainThread:withObject:waitUntilDone:");
-    if (!performSel) return 0;
-    uint64_t ret = r_msg(obj, performSel, sel, object, wait ? 1 : 0, 0);
-    if (!wait) {
-        // No-wait is fire-and-forget (r_msg2_main_async without the
-        // invocation): the selector may run after we return — even when the
-        // reply was lost — so the next remote interaction owes a settle.
-        r_settle_owe();
-    }
-    return ret;
+    // Run the selector on the main thread through our NSInvocation +
+    // dispatch_sync_f path; never performSelectorOnMainThread (deadlock).
+    (void)wait;
+    return r_msg_main(obj, sel, object, 0, 0, 0);
 }
 
 uint64_t r_cfstr(const char *s)
@@ -1623,6 +1688,17 @@ void r_release(uint64_t obj)
     r_msg(obj, r_sel("release"), 0, 0, 0, 0);
 }
 
+void ch_r_release_main_async(uint64_t obj)
+{
+    if (!r_is_objc_ptr(obj)) return;
+    r_release_on_main_async(obj);
+}
+
+bool ch_r_invoke_on_main_wait(uint64_t inv)
+{
+    return r_invoke_invocation_on_main_sync(inv);
+}
+
 int r_array_items_of_class(uint64_t array, uint64_t cls, uint64_t *out, int cap)
 {
     if (!r_is_objc_ptr(array) || cap <= 0) return 0;
@@ -1708,5 +1784,49 @@ bool r_read_nsstring(uint64_t str, char *out, size_t outLen)
 
     r_free(buf);
     return copied;
+}
+
+bool ch_r_read_cstring(uint64_t addr, char *out, size_t outLen)
+{
+    if (!addr || !out || outLen < 2) return false;
+    out[0] = '\0';
+    // class names / method type encodings live in the dyld shared cache, which
+    // ch_remote_read() cannot map with the shmem page helper. Copy the string
+    // into a target heap buffer first, then read that writable page.
+    uint64_t len = r_dlsym_call(R_TIMEOUT, "strlen", addr, 0, 0, 0, 0, 0, 0, 0);
+    if (!r_last_call_ok() || len == 0 || len >= outLen) return false;
+    uint64_t buf = r_dlsym_call(R_TIMEOUT, "malloc", len + 1, 0, 0, 0, 0, 0, 0, 0);
+    if (!buf || !r_last_call_ok()) return false;
+    uint64_t copied = r_dlsym_call(R_TIMEOUT, "memcpy", buf, addr, len + 1, 0, 0, 0, 0, 0);
+    if (!r_last_call_ok() || copied != buf || !ch_remote_read(buf, out, len + 1)) {
+        r_free(buf);
+        out[0] = '\0';
+        return false;
+    }
+    out[len] = '\0';
+    r_free(buf);
+    return true;
+}
+
+bool ch_r_object_class_name(uint64_t obj, char *out, size_t outLen)
+{
+    if (!obj || !out || outLen < 2) return false;
+    uint64_t cls = r_dlsym_call(R_TIMEOUT, "object_getClass", obj, 0, 0, 0, 0, 0, 0, 0);
+    if (!cls) return false;
+    uint64_t nm = r_dlsym_call(R_TIMEOUT, "class_getName", cls, 0, 0, 0, 0, 0, 0, 0);
+    return ch_r_read_cstring(nm, out, outLen);
+}
+
+bool ch_r_method_type_encoding(uint64_t obj, const char *selName, char *out, size_t outLen)
+{
+    if (!obj || !selName || !out || outLen < 2) return false;
+    uint64_t sel = r_sel(selName);
+    if (!sel) return false;
+    uint64_t cls = r_dlsym_call(R_TIMEOUT, "object_getClass", obj, 0, 0, 0, 0, 0, 0, 0);
+    if (!cls) return false;
+    uint64_t method = r_dlsym_call(R_TIMEOUT, "class_getInstanceMethod", cls, sel, 0, 0, 0, 0, 0, 0);
+    if (!method) return false;
+    uint64_t enc = r_dlsym_call(R_TIMEOUT, "method_getTypeEncoding", method, 0, 0, 0, 0, 0, 0, 0);
+    return ch_r_read_cstring(enc, out, outLen);
 }
 
