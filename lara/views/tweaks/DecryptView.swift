@@ -44,7 +44,6 @@ struct DecryptView: View {
     @State private var apps: [DecryptApp] = []
     @State private var decryptingbid: String? = nil
     @State private var errormsg: String? = nil
-    @State private var pendingdecrypt: DecryptApp? = nil
     @State private var decryptProgress: Double = 0.0
     @State private var appSizeBytes: Int64 = 0
     @State private var stageText: String = ""
@@ -165,18 +164,6 @@ struct DecryptView: View {
             decryptProgress = max(decryptProgress,
                                   kDecryptPhaseStart + p * kDecryptPhaseSpan)
         }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-            if let app = pendingdecrypt {
-                pendingdecrypt = nil
-                let pid = find_process_pid(app.executable)
-                if pid > 0 {
-                    doDecrypt(app, pid: pid)
-                } else {
-                    errormsg = "App is not running, try again."
-                    decryptingbid = nil
-                }
-            }
-        }
         .onChange(of: mgr.sbxready) { ready in
             if ready { loadApps() } else { apps.removeAll() }
         }
@@ -242,7 +229,7 @@ struct DecryptView: View {
     }
 
     func startDecrypt(_ app: DecryptApp) {
-        guard decryptingbid == nil && pendingdecrypt == nil else { return }
+        guard decryptingbid == nil else { return }
         guard mgr.dsready else { errormsg = "Kernel R/W not ready, run the exploit first."; return }
         guard mgr.sbxready else { errormsg = "Sandbox not escaped."; return }
 
@@ -277,63 +264,20 @@ struct DecryptView: View {
         errormsg = nil
         decryptingbid = app.bundleID
 
-        let pid = find_process_pid(app.executable)
-        if pid > 0 {
-            doDecrypt(app, pid: pid)
-        } else {
-            pendingdecrypt = app
-
-            var bgTask: UIBackgroundTaskIdentifier = .invalid
-            bgTask = UIApplication.shared.beginBackgroundTask(withName: "AutoResumeDecrypt") {
-                UIApplication.shared.endBackgroundTask(bgTask)
-            }
-
-            let ret = launch_app(app.bundleID)
-            guard ret == 0 else {
-                UIApplication.shared.endBackgroundTask(bgTask)
-                pendingdecrypt = nil
-                decryptingbid = nil
-                errormsg = "Could not launch app. Open it manually."
-                return
-            }
-
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 2.5) {
-                launch_app(Bundle.main.bundleIdentifier!)
-                usleep(500000)
-
-                if self.pendingdecrypt != nil {
-                    self.pendingdecrypt = nil
-                    let foundPid = find_process_pid(app.executable)
-                    if foundPid > 0 {
-                        DispatchQueue.main.async {
-                            self.doDecrypt(app, pid: foundPid)
-                        }
-                    } else {
-                        DispatchQueue.main.async {
-                            self.decryptingbid = nil
-                            self.errormsg = "Process not found after launch. Try manually."
-                        }
-                    }
-                }
-
-                DispatchQueue.main.async {
-                    UIApplication.shared.endBackgroundTask(bgTask)
-                }
-            }
-        }
+        // The app does not need to be running. A pid, if there is one, is only
+        // used to dump the main binary from memory should FairPlay refuse it.
+        doDecrypt(app, pid: find_process_pid(app.executable))
     }
 
     func doDecrypt(_ app: DecryptApp, pid: pid_t) {
         let appName = (app.bundlePath as NSString).lastPathComponent
-        let ipaName = app.name
+        let baseName = app.name
             .replacingOccurrences(of: " ", with: "")
             .replacingOccurrences(of: "\t", with: "")
-            .appending(".ipa")
         let workDir = documentspath + "/Decrypted/.tmp_" + app.bundleID
         let destAppPath = workDir + "/" + appName
         let payloadDir = workDir + "/Payload"
         let payloadAppPath = payloadDir + "/" + appName
-        let ipaPath = documentspath + "/Decrypted/" + ipaName
 
         laramgr.shared.logmsg("(decrypt) decrypting \(app.bundleID)...")
         laramgr.shared.logmsg("(decrypt) work dir: \(workDir)")
@@ -385,6 +329,11 @@ struct DecryptView: View {
             var lastCopyReport: Int64 = 0
             let copyTotal = max(Double(appSizeBytes), 1.0)
             for case let subpath as String in enumerator {
+                // watchOS binaries cannot be decrypted on an iPhone.
+                if subpath == "Watch" {
+                    enumerator.skipDescendants()
+                    continue
+                }
                 let src = (app.bundlePath as NSString).appendingPathComponent(subpath)
                 let dst = (destAppPath as NSString).appendingPathComponent(subpath)
                 var isDir: ObjCBool = false
@@ -414,35 +363,50 @@ struct DecryptView: View {
                 laramgr.shared.logmsg("(decrypt) WARNING: \(copyFailures) files failed to copy; IPA will be incomplete")
             }
 
-            self.setStage("Decrypting binary...", kDecryptPhaseStart)
-            let mainBinary = destAppPath + "/" + app.executable
-            let mainRet = decrypt_binary_pid((app.bundlePath + "/" + app.executable), pid, mainBinary)
-            guard mainRet == 0 else {
+            // Every Mach-O in the bundle: main binary, extensions, frameworks,
+            // dylibs. fairplay_decrypt ignores everything else.
+            self.setStage("Decrypting binaries...", kDecryptPhaseStart)
+            let subpaths = (fm.subpaths(atPath: app.bundlePath) ?? [])
+                .filter { $0 != "Watch" && !$0.hasPrefix("Watch/") }
+            var decrypted = 0
+            var failed: [String] = []
+            var sawMain = false
+            for (index, subpath) in subpaths.enumerated() {
+                let src = (app.bundlePath as NSString).appendingPathComponent(subpath)
+                let type = (try? fm.attributesOfItem(atPath: src))?[.type] as? FileAttributeType
+                guard type == .typeRegular else { continue }
+                let dst = (destAppPath as NSString).appendingPathComponent(subpath)
+                var ret = fairplay_decrypt(src, dst)
+                if subpath == app.executable {
+                    sawMain = true
+                    if ret < 0 && pid > 0 {
+                        laramgr.shared.logmsg("(decrypt) dumping main binary from memory instead")
+                        ret = decrypt_binary_pid(src, pid, dst) == 0 ? 1 : -1
+                    }
+                }
+                if ret > 0 {
+                    decrypted += 1
+                    laramgr.shared.logmsg("(decrypt) decrypted \(subpath)")
+                } else if ret < 0 {
+                    failed.append(subpath)
+                    laramgr.shared.logmsg("(decrypt) FAILED \(subpath)")
+                }
+                self.setStage("Decrypting binaries...",
+                              kDecryptPhaseStart + kDecryptPhaseSpan * Double(index + 1) / Double(subpaths.count))
+            }
+            laramgr.shared.logmsg("(decrypt) \(decrypted) binaries decrypted, \(failed.count) failed")
+
+            guard sawMain && !failed.contains(app.executable) else {
+                try? fm.removeItem(atPath: workDir)
                 DispatchQueue.main.async {
                     decryptingbid = nil
-                    errormsg = "Failed to decrypt main binary"
-                    laramgr.shared.logmsg("(decrypt) main binary decrypt failed")
+                    errormsg = "Failed to decrypt main binary. Open the app, return here and try again."
                 }
                 return
             }
-
-            let srcFrameworks = app.bundlePath + "/Frameworks"
-            var srcFwSt = stat()
-            if stat(srcFrameworks, &srcFwSt) == 0 {
-                let frameworksPath = destAppPath + "/Frameworks"
-                let frameworks = (try? fm.contentsOfDirectory(atPath: frameworksPath)) ?? []
-                for fw in frameworks where fw.hasSuffix(".framework") {
-                    let fwName = (fw as NSString).deletingPathExtension
-                    let fwBinary = frameworksPath + "/" + fw + "/" + fwName
-                    if !fm.fileExists(atPath: fwBinary) { continue }
-                    if is_encrypted_path(fwBinary) > 0 {
-                        let fwRet = decrypt_binary_pid(fwBinary, pid, fwBinary)
-                        if fwRet != 0 {
-                            laramgr.shared.logmsg("(decrypt) framework \(fwName) decrypt failed")
-                        }
-                    }
-                }
-            }
+            // Name an incomplete IPA so it is not mistaken for a good one.
+            let ipaPath = documentspath + "/Decrypted/" + baseName
+                + (failed.isEmpty ? ".ipa" : "-PARTIAL.ipa")
 
             do {
                 try fm.moveItem(atPath: destAppPath, toPath: payloadAppPath)
@@ -482,6 +446,9 @@ struct DecryptView: View {
 
             DispatchQueue.main.async {
                 decryptingbid = nil
+                if !failed.isEmpty {
+                    errormsg = "Still encrypted: " + failed.joined(separator: ", ")
+                }
                 laramgr.shared.logmsg("(decrypt) ipa saved to \(ipaPath)")
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                     presentShareSheet(with: URL(fileURLWithPath: ipaPath))
