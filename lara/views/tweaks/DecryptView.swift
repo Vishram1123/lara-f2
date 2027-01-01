@@ -405,9 +405,32 @@ struct DecryptView: View {
                 }
                 return
             }
-            // Name an incomplete IPA so it is not mistaken for a good one.
-            let ipaPath = documentspath + "/Decrypted/" + baseName
-                + (failed.isEmpty ? ".ipa" : "-PARTIAL.ipa")
+            // Installers reject an IPA with an encrypted extension, so leave out
+            // any extension that could not be decrypted.
+            var removed: [String] = []
+            var stillEncrypted: [String] = []
+            for path in failed {
+                let parts = path.split(separator: "/").map(String.init)
+                guard parts.count > 2,
+                      parts[0] == "PlugIns" || parts[0] == "Extensions",
+                      parts[1].hasSuffix(".appex") else {
+                    stillEncrypted.append(path)
+                    continue
+                }
+                let appex = parts[0] + "/" + parts[1]
+                if removed.contains(appex) { continue }
+                do {
+                    try fm.removeItem(atPath: (destAppPath as NSString).appendingPathComponent(appex))
+                    removed.append(appex)
+                    laramgr.shared.logmsg("(decrypt) left out \(appex) (could not decrypt it)")
+                } catch {
+                    stillEncrypted.append(path)
+                    laramgr.shared.logmsg("(decrypt) could not remove \(appex): \(error.localizedDescription)")
+                }
+            }
+            // Name an incomplete IPA so it is not mistaken for a full one.
+            let suffix = !stillEncrypted.isEmpty ? "-PARTIAL" : (removed.isEmpty ? "" : "-NoExtensions")
+            let ipaPath = documentspath + "/Decrypted/" + baseName + suffix + ".ipa"
 
             do {
                 try fm.moveItem(atPath: destAppPath, toPath: payloadAppPath)
@@ -447,8 +470,10 @@ struct DecryptView: View {
 
             DispatchQueue.main.async {
                 decryptingbid = nil
-                if !failed.isEmpty {
-                    errormsg = "Still encrypted: " + failed.joined(separator: ", ")
+                if !stillEncrypted.isEmpty {
+                    errormsg = "Still encrypted: " + stillEncrypted.joined(separator: ", ")
+                } else if !removed.isEmpty {
+                    errormsg = "Left out \(removed.count) extensions that could not be decrypted."
                 }
                 laramgr.shared.logmsg("(decrypt) ipa saved to \(ipaPath)")
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
