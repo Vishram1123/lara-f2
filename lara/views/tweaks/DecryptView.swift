@@ -366,8 +366,9 @@ struct DecryptView: View {
             // Every Mach-O in the bundle: main binary, extensions, frameworks,
             // dylibs. fairplay_decrypt ignores everything else.
             self.setStage("Decrypting binaries...", kDecryptPhaseStart)
-            let subpaths = (fm.subpaths(atPath: app.bundlePath) ?? [])
-                .filter { $0 != "Watch" && !$0.hasPrefix("Watch/") }
+            // The main binary goes first, so a stall on anything else cannot cost it.
+            let subpaths = [app.executable] + (fm.subpaths(atPath: app.bundlePath) ?? [])
+                .filter { $0 != app.executable && $0 != "Watch" && !$0.hasPrefix("Watch/") }
             var decrypted = 0
             var failed: [String] = []
             var sawMain = false
